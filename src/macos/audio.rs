@@ -13,7 +13,7 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_av_foundation::{
     AVAsset, AVAssetExportPresetAppleM4A, AVAssetExportSession, AVAssetExportSessionStatus,
-    AVAsynchronousKeyValueLoading, AVFileTypeAppleM4A, AVURLAsset,
+    AVAssetTrack, AVAsynchronousKeyValueLoading, AVFileTypeAppleM4A, AVMediaTypeAudio, AVURLAsset,
 };
 use objc2_core_media::{CMTime, CMTimeRange};
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
@@ -55,6 +55,7 @@ pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
     let url = file_url(path)?;
     // SAFETY: The URL points at an existing media file.
     let asset = unsafe { AVURLAsset::assetWithURL(&url) };
+    ensure_audio_track(&asset)?;
     let duration = load_duration(&asset)?;
 
     let mut segments = Vec::new();
@@ -72,6 +73,47 @@ pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
     }
 
     Ok(segments)
+}
+
+/// Fail early when the file has no audio track.
+///
+/// A silent video (for example a screen recording without a microphone track)
+/// would otherwise fail deep inside the export with an opaque "Operation
+/// Stopped" error.
+fn ensure_audio_track(asset: &AVAsset) -> Result<()> {
+    // SAFETY: This is a framework-provided static.
+    let media_type = unsafe { AVMediaTypeAudio }.context("audio media type is unavailable")?;
+
+    let (tx, rx) = channel();
+    let block = RcBlock::new(
+        move |tracks: *mut NSArray<AVAssetTrack>, error: *mut NSError| {
+            if !error.is_null() {
+                // SAFETY: The error pointer is valid for the callback.
+                let message = unsafe { (*error).localizedDescription().to_string() };
+                let _ = tx.send(Err(message));
+                return;
+            }
+            let count = if tracks.is_null() {
+                0
+            } else {
+                // SAFETY: The array pointer is valid for the callback.
+                unsafe { (*tracks).count() }
+            };
+            let _ = tx.send(Ok(count));
+        },
+    );
+
+    // SAFETY: The block outlives the asynchronous load request.
+    unsafe { asset.loadTracksWithMediaType_completionHandler(media_type, &block) };
+
+    let count = util::wait_for(&rx, Duration::from_secs(30))
+        .context("timed out inspecting media tracks")?
+        .map_err(|message| anyhow::anyhow!("could not inspect media tracks: {message}"))?;
+
+    if count == 0 {
+        bail!("file has no audio track to transcribe");
+    }
+    Ok(())
 }
 
 /// Load the asset duration asynchronously.

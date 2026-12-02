@@ -30,6 +30,9 @@
 /fixtures/private
 /fixtures/generated
 
+# Ad-hoc real-world files and their test output stay local.
+/Test Samples
+
 # Local environment
 .env
 .env.local

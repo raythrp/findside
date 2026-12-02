@@ -1,4 +1,4 @@
-.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug fixtures
+.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug fixtures test-samples
 
 check: fmt clippy test
 
@@ -25,6 +25,9 @@ bundle-debug:
 
 fixtures:
 	scripts/gen-fixtures.sh
+
+test-samples:
+	scripts/test-samples.sh
 
 clean:
 	cargo clean

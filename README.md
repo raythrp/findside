@@ -34,7 +34,14 @@ dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.xlsx
 open -n -W -a "$PWD/dist/Findside.app" \
   --stdout /tmp/speech.out \
   --args probe "$PWD/fixtures/generated/sample.mp4" --allow-network
+
+# Run every extractor over the fixtures plus any files in "Test Samples/"
+# and write "Test Samples/RESULTS.md".
+make test-samples
 ```
+
+Drop your own documents into `Test Samples/` to exercise real inputs; the folder and its output
+are git-ignored.
 
 `--allow-network` is a testing escape hatch. Indexing defaults to on-device recognition and skips
 media when local recognition is unavailable. On-device Speech also requires Dictation to be enabled
@@ -71,7 +78,9 @@ testing happens through the bundled app; see [docs/tcc-testing.md](docs/tcc-test
 ```
 src/            crate root; CLI entry
 docs/           decisions and testing notes
+scripts/        bundle, fixtures, sample runner, PATH shim
 fixtures/       synthetic test inputs (generated); private/ is ignored
+Test Samples/   local real-world inputs and results; git-ignored
 ```
 
 ## Privacy
@@ -79,6 +88,7 @@ fixtures/       synthetic test inputs (generated); private/ is ignored
 - The index lives in `~/Library/Application Support/Findside/`, outside any folder you index.
 - Extracted text and transcripts never leave the machine. Speech is on-device only; if a locale
   cannot be recognized locally, audio is skipped rather than sent to Apple's servers.
-- `fixtures/private/` is ignored so real documents cannot be committed by accident.
+- `fixtures/private/` and `Test Samples/` are ignored so real documents cannot be committed by
+  accident.
 
 Design decisions and their rationale are recorded in [docs/decisions.md](docs/decisions.md).
