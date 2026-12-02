@@ -1,0 +1,459 @@
+//! SQLite storage for folders, files, and searchable segments.
+//!
+//! The FTS5 table uses `content='segments'` with triggers, so the inverted
+//! index is always consistent with the rows it derives from.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::extract::Kind;
+use crate::pipeline::Segment;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS folders (
+    id              INTEGER PRIMARY KEY,
+    path            TEXT NOT NULL UNIQUE,
+    added_at        INTEGER NOT NULL,
+    last_indexed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id          INTEGER PRIMARY KEY,
+    folder_id   INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    skip_reason TEXT,
+    indexed_at  INTEGER,
+    UNIQUE(folder_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS files_folder ON files(folder_id);
+
+CREATE TABLE IF NOT EXISTS segments (
+    id      INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    seq     INTEGER NOT NULL,
+    start   REAL,
+    text    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS segments_file ON segments(file_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+    text,
+    content='segments',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS segments_ai AFTER INSERT ON segments BEGIN
+    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS segments_ad AFTER DELETE ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS segments_au AFTER UPDATE ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+END;
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Indexed,
+    Skipped,
+    Error,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Indexed => "indexed",
+            Status::Skipped => "skipped",
+            Status::Error => "error",
+        }
+    }
+
+    fn from_str(value: &str) -> Self {
+        match value {
+            "indexed" => Status::Indexed,
+            "skipped" => Status::Skipped,
+            _ => Status::Error,
+        }
+    }
+}
+
+pub struct FileState {
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub status: Status,
+}
+
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub folders: i64,
+    pub files: i64,
+    pub indexed: i64,
+    pub skipped: i64,
+    pub errors: i64,
+    pub segments: i64,
+}
+
+pub struct FolderInfo {
+    pub path: String,
+    pub files: i64,
+    pub last_indexed_at: Option<i64>,
+}
+
+pub struct Db {
+    conn: Connection,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("could not open index at {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA journal_mode = WAL;",
+        )?;
+
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            bail!(
+                "index schema is newer than this build ({version} > {SCHEMA_VERSION}); \
+                 update findside"
+            );
+        }
+        if version < SCHEMA_VERSION {
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+
+        Ok(Self { conn })
+    }
+
+    pub fn upsert_folder(&self, path: &str) -> Result<i64> {
+        self.conn
+            .query_row(
+                "INSERT INTO folders (path, added_at) VALUES (?1, ?2)
+                 ON CONFLICT(path) DO UPDATE SET path = excluded.path
+                 RETURNING id",
+                params![path, super::now()],
+                |row| row.get(0),
+            )
+            .context("could not record folder")
+    }
+
+    pub fn mark_folder_indexed(&self, folder_id: i64, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE folders SET last_indexed_at = ?1 WHERE id = ?2",
+            params![at, folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn file_state(&self, folder_id: i64, path: &str) -> Result<Option<FileState>> {
+        let state = self
+            .conn
+            .query_row(
+                "SELECT size, mtime_ns, status FROM files
+                 WHERE folder_id = ?1 AND path = ?2",
+                params![folder_id, path],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        Ok(state.map(|(size, mtime_ns, status)| FileState {
+            size,
+            mtime_ns,
+            status: Status::from_str(&status),
+        }))
+    }
+
+    /// Record a file that produced no searchable text, such as a skipped or
+    /// failed file. Any text from an earlier run is removed in the same call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_status(
+        &self,
+        folder_id: i64,
+        path: &str,
+        kind: Kind,
+        size: i64,
+        mtime_ns: i64,
+        status: Status,
+        reason: Option<&str>,
+    ) -> Result<i64> {
+        debug_assert_ne!(status, Status::Indexed);
+        let tx = self.conn.unchecked_transaction()?;
+        let id = upsert_file(
+            &tx, folder_id, path, kind, size, mtime_ns, status, reason, None,
+        )?;
+        tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Record a file and replace all of its segments atomically, so an
+    /// interrupted run cannot leave a file marked `indexed` with stale text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_indexed(
+        &self,
+        folder_id: i64,
+        path: &str,
+        kind: Kind,
+        size: i64,
+        mtime_ns: i64,
+        segments: &[Segment],
+    ) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = upsert_file(
+            &tx,
+            folder_id,
+            path,
+            kind,
+            size,
+            mtime_ns,
+            Status::Indexed,
+            None,
+            Some(super::now()),
+        )?;
+        tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO segments (file_id, seq, start, text) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (seq, segment) in segments.iter().enumerate() {
+                insert.execute(params![id, seq as i64, segment.start, segment.text])?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn folder_files(&self, folder_id: i64) -> Result<Vec<(String, i64)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, id FROM files WHERE folder_id = ?1")?;
+        let rows = statement.query_map([folder_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn delete_file(&self, file_id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        self.conn
+            .query_row(
+                "SELECT
+                     (SELECT count(*) FROM folders),
+                     (SELECT count(*) FROM files),
+                     (SELECT count(*) FROM files WHERE status = 'indexed'),
+                     (SELECT count(*) FROM files WHERE status = 'skipped'),
+                     (SELECT count(*) FROM files WHERE status = 'error'),
+                     (SELECT count(*) FROM segments)",
+                [],
+                |row| {
+                    Ok(Stats {
+                        folders: row.get(0)?,
+                        files: row.get(1)?,
+                        indexed: row.get(2)?,
+                        skipped: row.get(3)?,
+                        errors: row.get(4)?,
+                        segments: row.get(5)?,
+                    })
+                },
+            )
+            .context("could not read index statistics")
+    }
+
+    pub fn folders(&self) -> Result<Vec<FolderInfo>> {
+        let mut statement = self.conn.prepare(
+            "SELECT f.path,
+                    (SELECT count(*) FROM files WHERE folder_id = f.id),
+                    f.last_indexed_at
+             FROM folders f
+             ORDER BY f.path",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(FolderInfo {
+                path: row.get(0)?,
+                files: row.get(1)?,
+                last_indexed_at: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[cfg(test)]
+    fn count_matches(&self, query: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM segments_fts WHERE segments_fts MATCH ?1",
+            [query],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_file(
+    conn: &Connection,
+    folder_id: i64,
+    path: &str,
+    kind: Kind,
+    size: i64,
+    mtime_ns: i64,
+    status: Status,
+    reason: Option<&str>,
+    indexed_at: Option<i64>,
+) -> Result<i64> {
+    conn.query_row(
+        "INSERT INTO files
+             (folder_id, path, kind, size, mtime_ns, status, skip_reason, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(folder_id, path) DO UPDATE SET
+             kind = excluded.kind,
+             size = excluded.size,
+             mtime_ns = excluded.mtime_ns,
+             status = excluded.status,
+             skip_reason = excluded.skip_reason,
+             indexed_at = excluded.indexed_at
+         RETURNING id",
+        params![
+            folder_id,
+            path,
+            kind.key(),
+            size,
+            mtime_ns,
+            status.as_str(),
+            reason,
+            indexed_at
+        ],
+        |row| row.get(0),
+    )
+    .with_context(|| format!("could not record {path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(text: &str) -> Segment {
+        Segment {
+            start: None,
+            text: text.to_string(),
+        }
+    }
+
+    fn index(db: &Db, folder: i64, path: &str, text: &str) -> i64 {
+        db.record_indexed(folder, path, Kind::Text, 10, 1, &[segment(text)])
+            .unwrap()
+    }
+
+    #[test]
+    fn fts_tracks_segments_through_insert_and_delete() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        let file = index(&db, folder, "a.txt", "the zebracorn lives here");
+
+        assert_eq!(db.count_matches("zebracorn").unwrap(), 1);
+
+        db.delete_file(file).unwrap();
+        assert_eq!(db.count_matches("zebracorn").unwrap(), 0);
+    }
+
+    #[test]
+    fn reindex_replaces_old_text() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        index(&db, folder, "a.txt", "alpha beta");
+        index(&db, folder, "a.txt", "gamma delta");
+
+        assert_eq!(db.count_matches("alpha").unwrap(), 0);
+        assert_eq!(db.count_matches("gamma").unwrap(), 1);
+    }
+
+    #[test]
+    fn skipped_file_drops_searchable_text() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        index(&db, folder, "a.txt", "searchable");
+
+        db.record_status(
+            folder,
+            "a.txt",
+            Kind::Text,
+            10,
+            2,
+            Status::Skipped,
+            Some("no extractable text"),
+        )
+        .unwrap();
+
+        assert_eq!(db.count_matches("searchable").unwrap(), 0);
+        assert_eq!(db.stats().unwrap().skipped, 1);
+    }
+
+    #[test]
+    fn state_round_trips_and_deletion_is_scoped() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        db.record_indexed(folder, "a.txt", Kind::Text, 10, 123, &[segment("hello")])
+            .unwrap();
+        db.record_status(
+            folder,
+            "b.txt",
+            Kind::Text,
+            20,
+            456,
+            Status::Error,
+            Some("boom"),
+        )
+        .unwrap();
+
+        let state = db.file_state(folder, "a.txt").unwrap().unwrap();
+        assert_eq!(state.size, 10);
+        assert_eq!(state.mtime_ns, 123);
+        assert_eq!(state.status, Status::Indexed);
+
+        let files = db.folder_files(folder).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(db.folders().unwrap().len(), 1);
+        assert_eq!(db.stats().unwrap().files, 2);
+        assert_eq!(db.stats().unwrap().errors, 1);
+    }
+}

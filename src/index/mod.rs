@@ -1,0 +1,275 @@
+//! Indexing orchestration: walk a folder, extract each file, write the index.
+
+pub mod db;
+mod scan;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use crate::extract::Kind;
+use crate::macos;
+use crate::pipeline;
+
+pub use db::{Db, Status};
+
+/// `~/Library/Application Support/Findside/index.sqlite`.
+pub fn default_db_path() -> Result<PathBuf> {
+    let base = dirs::data_dir().context("could not locate Application Support")?;
+    Ok(base.join("Findside").join("index.sqlite"))
+}
+
+pub struct Options {
+    pub folder: PathBuf,
+    pub allow_network: bool,
+    pub force: bool,
+}
+
+#[derive(Default)]
+pub struct Summary {
+    pub discovered: usize,
+    pub indexed: usize,
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub errors: usize,
+    pub removed: usize,
+    pub segments: usize,
+    pub chars: usize,
+    pub duration: Duration,
+}
+
+pub enum Progress {
+    Discovered {
+        total: usize,
+    },
+    File {
+        done: usize,
+        total: usize,
+        path: String,
+        kind: Kind,
+    },
+    Error {
+        path: String,
+        message: String,
+    },
+    Removed {
+        path: String,
+    },
+}
+
+pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Result<Summary> {
+    let started = Instant::now();
+
+    let folder = std::fs::canonicalize(&options.folder)
+        .with_context(|| format!("cannot open folder {}", options.folder.display()))?;
+    if !folder.is_dir() {
+        bail!("not a folder: {}", folder.display());
+    }
+    let folder_path = folder
+        .to_str()
+        .context("folder path is not valid UTF-8")?
+        .to_string();
+
+    let folder_id = db.upsert_folder(&folder_path)?;
+    let scan = scan::collect(&folder);
+
+    for (path, message) in &scan.errors {
+        progress(Progress::Error {
+            path: path.display().to_string(),
+            message: message.clone(),
+        });
+    }
+    progress(Progress::Discovered {
+        total: scan.files.len(),
+    });
+
+    let total = scan.files.len();
+    let mut seen = HashSet::with_capacity(total);
+    let mut summary = Summary {
+        errors: scan.errors.len(),
+        ..Summary::default()
+    };
+
+    // Check Speech once per run instead of once per media file. A denied
+    // permission or missing locale then skips media with one clear reason.
+    let mut media_checked = false;
+    let mut media_reason: Option<String> = None;
+
+    for (index, file) in scan.files.iter().enumerate() {
+        let relative = file.relative.to_string_lossy().into_owned();
+        seen.insert(relative.clone());
+        summary.discovered += 1;
+        progress(Progress::File {
+            done: index + 1,
+            total,
+            path: relative.clone(),
+            kind: file.kind,
+        });
+
+        if !options.force
+            && let Some(state) = db.file_state(folder_id, &relative)?
+            && state.status == Status::Indexed
+            && state.size == file.size
+            && state.mtime_ns == file.mtime_ns
+        {
+            summary.unchanged += 1;
+            continue;
+        }
+
+        if file.kind.is_media() {
+            if !media_checked {
+                media_checked = true;
+                if let Err(err) = macos::audio::check_available(options.allow_network) {
+                    media_reason = Some(format!("{err:#}"));
+                }
+            }
+            if let Some(reason) = &media_reason {
+                db.record_status(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    Status::Skipped,
+                    Some(reason),
+                )?;
+                summary.skipped += 1;
+                continue;
+            }
+        }
+
+        match pipeline::extract(&file.absolute, file.kind, options.allow_network) {
+            Ok(extraction) if !extraction.is_empty() => {
+                summary.segments += extraction.segments.len();
+                summary.chars += extraction.char_count();
+                db.record_indexed(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    &extraction.segments,
+                )?;
+                summary.indexed += 1;
+            }
+            Ok(_) => {
+                db.record_status(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    Status::Skipped,
+                    Some("no extractable text"),
+                )?;
+                summary.skipped += 1;
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                progress(Progress::Error {
+                    path: relative.clone(),
+                    message: message.clone(),
+                });
+                db.record_status(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    Status::Error,
+                    Some(&message),
+                )?;
+                summary.errors += 1;
+            }
+        }
+    }
+
+    // Only prune when the walk completed cleanly: an unreadable directory must
+    // not look like a mass deletion.
+    if scan.errors.is_empty() {
+        for (path, id) in db.folder_files(folder_id)? {
+            if !seen.contains(&path) {
+                db.delete_file(id)?;
+                summary.removed += 1;
+                progress(Progress::Removed { path });
+            }
+        }
+    }
+
+    db.mark_folder_indexed(folder_id, now())?;
+    summary.duration = started.elapsed();
+    Ok(summary)
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A unique directory under the system temp root, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "findside-index-test-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn run_indexes_resumes_and_prunes() {
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(folder.join("nested")).unwrap();
+        fs::write(folder.join("a.txt"), "alpha").unwrap();
+        fs::write(folder.join("nested/b.md"), "beta").unwrap();
+        fs::write(folder.join(".hidden.txt"), "hidden").unwrap();
+        fs::write(folder.join("notes.xyz"), "unsupported").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let options = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+        };
+        let mut ignore = |_: Progress| {};
+
+        let first = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(first.discovered, 2, "hidden and unsupported are skipped");
+        assert_eq!(first.indexed, 2);
+        assert_eq!(first.errors, 0);
+        assert_eq!(db.stats().unwrap().indexed, 2);
+
+        let second = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(second.indexed, 0);
+        assert_eq!(second.unchanged, 2);
+
+        fs::remove_file(folder.join("a.txt")).unwrap();
+        let third = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(third.removed, 1);
+        assert_eq!(db.stats().unwrap().files, 1);
+    }
+}

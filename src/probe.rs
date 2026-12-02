@@ -1,12 +1,12 @@
 //! `findside probe <path>`: run one file through the extraction pipeline and
-//! print a summary. This is the M0 harness for validating each backend.
+//! print a summary. This is the harness for validating each backend.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::extract::{self, Kind};
-use crate::macos;
+use crate::extract;
+use crate::pipeline::{self, Detail};
 
 const PREVIEW_CHARS: usize = 600;
 
@@ -17,64 +17,36 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
     println!("path: {}", path.display());
     println!("kind: {}", kind.label());
 
-    match kind {
-        Kind::Text => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("could not read {}", path.display()))?;
-            print_text(&text);
-        }
-        Kind::Pdf => {
-            let pages = macos::pdf::extract(path)?;
-            println!("pages: {}", pages.len());
-            let text = pages
+    let extraction = pipeline::extract(path, kind, allow_network)?;
+
+    match &extraction.detail {
+        Detail::Pdf { pages } => {
+            println!("pages: {pages}");
+            let text = extraction
+                .segments
                 .iter()
-                .map(|page| format!("--- page {} ---\n{}", page.number, page.text))
+                .enumerate()
+                .map(|(index, segment)| format!("--- page {} ---\n{}", index + 1, segment.text))
                 .collect::<Vec<_>>()
                 .join("\n");
             print_text(&text);
         }
-        Kind::WordProcessing => {
-            require_main_thread()?;
-            let text = macos::office::read_word_processing(path)?;
-            print_text(&text);
+        Detail::Image {
+            lines,
+            mean_confidence,
+        } => {
+            println!("lines: {lines} (mean confidence {mean_confidence:.2})");
+            print_text(&extraction.joined_text());
         }
-        Kind::Spreadsheet => {
-            let text = macos::office::read_spreadsheet(path)?;
-            print_text(&text);
-        }
-        Kind::Image => {
-            let lines = macos::ocr::recognize(path)?;
-            let mean_confidence = if lines.is_empty() {
-                0.0
-            } else {
-                lines.iter().map(|line| line.confidence).sum::<f32>() / lines.len() as f32
-            };
-            println!(
-                "lines: {} (mean confidence {mean_confidence:.2})",
-                lines.len()
-            );
-            let text = lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            print_text(&text);
-        }
-        Kind::Audio | Kind::Video => {
-            let segments = macos::audio::transcribe(path, allow_network)?;
-            println!("segments: {}", segments.len());
-            for segment in &segments {
-                println!("[{:>7.1}s] {}", segment.start, segment.text);
+        Detail::Media => {
+            println!("segments: {}", extraction.segments.len());
+            for segment in &extraction.segments {
+                println!("[{:>7.1}s] {}", segment.start.unwrap_or(0.0), segment.text);
             }
         }
+        Detail::Plain => print_text(&extraction.joined_text()),
     }
 
-    Ok(())
-}
-
-fn require_main_thread() -> Result<()> {
-    objc2::MainThreadMarker::new()
-        .context("AppKit document loading must run on the main thread")?;
     Ok(())
 }
 

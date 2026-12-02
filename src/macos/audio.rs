@@ -34,7 +34,11 @@ pub struct Segment {
     pub text: String,
 }
 
-pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
+/// Check that Speech can run, before spending time on any media file.
+///
+/// Indexing calls this once for the whole run so a denied permission or a
+/// missing on-device locale skips media instead of prompting per file.
+pub fn check_available(allow_network: bool) -> Result<()> {
     ensure_authorization()?;
 
     // SAFETY: `init` returns nil when the system has no usable recognizer.
@@ -48,9 +52,18 @@ pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
     if !allow_network && !unsafe { recognizer.supportsOnDeviceRecognition() } {
         bail!(
             "on-device speech recognition is unavailable for this locale; \
-             pass --allow-network to allow Apple's servers"
+             enable Dictation or pass --allow-network to allow Apple's servers"
         );
     }
+    Ok(())
+}
+
+pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
+    check_available(allow_network)?;
+
+    // SAFETY: `init` returns nil when the system has no usable recognizer.
+    let recognizer = unsafe { SFSpeechRecognizer::init(SFSpeechRecognizer::alloc()) }
+        .context("Speech recognizer is unavailable")?;
 
     let url = file_url(path)?;
     // SAFETY: The URL points at an existing media file.

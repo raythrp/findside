@@ -9,23 +9,28 @@ path in the extraction pipeline.
 
 ## Status
 
-Schema and architecture are settled. The M0 spike is in place: the bundled app opens the native
-folder picker, and `probe` extracts text, PDF, Office, image (OCR), and audio/video transcripts.
-There is no index or search yet.
+The index core is in place. `index` walks a folder, extracts every supported file into SQLite, and
+resumes from the previous run. `status` reports what the index contains. Search is the next
+milestone; until then, queries can be run directly against the FTS5 table with `sqlite3`.
 
 | Milestone | Scope | State |
 |---|---|---|
 | M0 — spike | Bundled app, folder picker, Speech auth, OCR, PDF, DOCX/XLSX, MP4 audio | done |
-| M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | next |
-| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | planned |
+| M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | done |
+| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | next |
 | M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | planned |
 
-## Try the spike
+## Try it
 
 ```sh
 make bundle                       # dist/Findside.app, ad-hoc signed
 make fixtures                     # synthetic inputs in fixtures/generated/
 
+# Index a folder (opens the folder picker when --folder is omitted).
+dist/Findside.app/Contents/MacOS/findside index --folder fixtures/generated
+dist/Findside.app/Contents/MacOS/findside status
+
+# Inspect one file without touching the index.
 dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.pdf
 dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.png
 dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.xlsx
@@ -43,6 +48,15 @@ make test-samples
 Drop your own documents into `Test Samples/` to exercise real inputs; the folder and its output
 are git-ignored.
 
+The index is incremental: a file whose size and modification time are unchanged is not re-read.
+Hidden files and directories are ignored, as are extensions the extractors do not support. Files
+that disappear are removed from the index, but only when the whole folder walk completed without
+errors — an unreadable directory never looks like a mass deletion. `index --force` re-extracts
+everything.
+
+Use `--db PATH` on any command to point at a different database, which is how tests and throwaway
+indexes stay away from the real one in Application Support.
+
 `--allow-network` is a testing escape hatch. Indexing defaults to on-device recognition and skips
 media when local recognition is unavailable. On-device Speech also requires Dictation to be enabled
 in System Settings → Keyboard; without it, the framework reports "Siri and Dictation are disabled".
@@ -57,14 +71,20 @@ make check   # fmt + clippy + tests
 make build   # release binary
 ```
 
-## Usage (planned)
+## Usage
 
 ```sh
 findside index                      # opens the native folder picker
 findside index --folder ~/Documents # no picker, useful for scripts
+findside index --force              # ignore size/mtime and re-extract
+findside status                     # folders, file counts, index size
+```
+
+Planned for M2:
+
+```sh
 findside search "quarterly report"  # ranked content hits with snippets
 findside search "type:pdf after:2025-01-01 invoice" --json
-findside status
 ```
 
 ## Why the bundled app matters
@@ -76,7 +96,14 @@ testing happens through the bundled app; see [docs/tcc-testing.md](docs/tcc-test
 ## Layout
 
 ```
-src/            crate root; CLI entry
+src/
+  main.rs       CLI entry
+  extract.rs    extension classifier
+  pipeline.rs   shared extraction pipeline (one Segment list per file)
+  pptx.rs       PPTX text extraction
+  probe.rs      single-file inspection command
+  index/        scanner, SQLite schema, incremental indexing
+  macos/        Vision, PDFKit, AppKit, AVFoundation, Speech, folder picker
 docs/           decisions and testing notes
 scripts/        bundle, fixtures, sample runner, PATH shim
 fixtures/       synthetic test inputs (generated); private/ is ignored

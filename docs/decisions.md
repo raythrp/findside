@@ -122,3 +122,19 @@ a bundle identifier to attach the grant to.
 **Cost.** An ad-hoc signature changes on every rebuild, so a Speech grant can be forgotten between
 builds. Pin a real identity before long indexing runs. Launching the binary directly from a terminal
 is not a valid permission test; LaunchServices must start it as an app.
+
+## ADR-11: Incremental index by size and modification time
+
+**Decision.** A file is re-extracted only when its size or modification time differs from the last
+run, unless `--force` is passed. Hidden files and directories are skipped. Rows for missing files
+are deleted only after a walk with no directory errors.
+
+**Why.** Re-OCRing and re-transcribing an unchanged tree is the expensive part of indexing, and the
+file count target is small enough that a full walk is still cheap. Size plus nanosecond mtime is a
+standard, dependency-free change check. Skipping hidden entries keeps `.git`, caches, and
+`.DS_Store` out of the index. Deferring deletion avoids turning a transient permission error into a
+mass prune, while a clean walk still converges after real deletions.
+
+**Cost.** Editors that preserve both size and mtime can hide an edit until `--force`; a content hash
+would catch that at the price of reading every file on every run. A file that is present but
+unreadable is recorded as an error and retried on the next run.

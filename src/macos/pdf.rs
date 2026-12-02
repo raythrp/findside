@@ -7,7 +7,6 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_pdf_kit::PDFDocument;
 
 pub struct Page {
-    pub number: usize,
     pub text: String,
 }
 
@@ -35,10 +34,7 @@ pub fn extract(path: &Path) -> Result<Vec<Page>> {
             let text = unsafe { page.string() }
                 .map(|text| text.to_string())
                 .unwrap_or_default();
-            pages.push(Page {
-                number: index + 1,
-                text,
-            });
+            pages.push(Page { text });
         }
 
         Ok(pages)
