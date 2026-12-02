@@ -108,3 +108,17 @@ cheaper than any dependency.
 
 **Cost.** AppKit document loading is not documented as thread-safe, so those calls need a main
 thread hop. HTML is deliberately excluded from that path because it can fetch remote resources.
+
+## ADR-10: Ad-hoc signing during development
+
+**Decision.** `make bundle` assembles `dist/Findside.app` and signs it ad-hoc unless
+`CODESIGN_IDENTITY` is set. Permission tests launch the bundle through
+`open -a ... --args`, and the `scripts/findside` shim execs the bundled binary for normal use.
+
+**Why.** No Apple Development identity is configured on the development machine, but the bundle is
+still required: `NSSpeechRecognitionUsageDescription` must come from an `Info.plist`, and TCC needs
+a bundle identifier to attach the grant to.
+
+**Cost.** An ad-hoc signature changes on every rebuild, so a Speech grant can be forgotten between
+builds. Pin a real identity before long indexing runs. Launching the binary directly from a terminal
+is not a valid permission test; LaunchServices must start it as an app.

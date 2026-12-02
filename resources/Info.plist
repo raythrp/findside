@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>findside</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.raythrp.findside</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Findside</string>
+	<key>CFBundleDisplayName</key>
+	<string>Findside</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Findside transcribes audio and video on this Mac so you can search what was said. Recordings are processed on-device.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Findside reads the folder you choose so it can build a local search index.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Findside reads the folder you choose so it can build a local search index.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Findside reads the folder you choose so it can build a local search index.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Findside reads the folder you choose so it can build a local search index.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Findside reads the folder you choose so it can build a local search index.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Rayhan Athar. All rights reserved.</string>
+</dict>
+</plist>

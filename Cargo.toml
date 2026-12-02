@@ -4,3 +4,71 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0"
+block2 = "0.6"
+calamine = "0.39"
+clap = { version = "4.5", features = ["derive"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSRunningApplication",
+    "NSResponder",
+    "NSWindow",
+    "NSPanel",
+    "NSSavePanel",
+    "NSOpenPanel",
+    "NSAttributedString",
+] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "AVAsset",
+    "AVAssetExportSession",
+    "AVAsynchronousKeyValueLoading",
+    "AVMediaFormat",
+    "block2",
+    "objc2-core-media",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std",
+    "CMTime",
+    "CMTimeRange",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSURL",
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSDate",
+    "NSRunLoop",
+    "NSLocale",
+    "NSData",
+    "NSValue",
+    "NSGeometry",
+    "NSAttributedString",
+] }
+objc2-pdf-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "PDFDocument",
+    "PDFPage",
+] }
+objc2-speech = { version = "0.3", default-features = false, features = [
+    "std",
+    "SFSpeechRecognizer",
+    "SFSpeechRecognitionRequest",
+    "SFSpeechRecognitionTask",
+    "SFSpeechRecognitionResult",
+    "SFTranscription",
+    "block2",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "VNRecognizeTextRequest",
+    "VNRequestHandler",
+    "VNRequest",
+    "VNObservation",
+    "VNTypes",
+    "objc2-core-foundation",
+] }

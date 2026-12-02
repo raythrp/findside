@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Assemble dist/Findside.app around the compiled binary and sign it.
+#
+# TCC keys permissions to a bundle identity, so Speech only works when the
+# binary runs from inside this bundle. PROFILE=debug builds a debug binary.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROFILE="${PROFILE:-release}"
+IDENTITY="${CODESIGN_IDENTITY:--}"
+BUNDLE_ID="io.github.raythrp.findside"
+APP="$ROOT/dist/Findside.app"
+
+case "$PROFILE" in
+	release)
+		cargo build --release --manifest-path "$ROOT/Cargo.toml"
+		BIN="$ROOT/target/release/findside"
+		;;
+	debug)
+		cargo build --manifest-path "$ROOT/Cargo.toml"
+		BIN="$ROOT/target/debug/findside"
+		;;
+	*)
+		echo "error: PROFILE must be 'release' or 'debug'" >&2
+		exit 1
+		;;
+esac
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/findside"
+cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
+printf 'APPL????' >"$APP/Contents/PkgInfo"
+
+# Ad-hoc by default. A stable CODESIGN_IDENTITY keeps TCC grants across rebuilds.
+codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$APP"
+codesign --verify --strict "$APP"
+
+echo "bundle: $APP"
+codesign -dvv "$APP" 2>&1 | grep -E 'Identifier|Signature|TeamIdentifier|CDHash' || true

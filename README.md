@@ -9,14 +9,36 @@ path in the extraction pipeline.
 
 ## Status
 
-Schema and architecture are settled; implementation starts with the M0 spike. Nothing is usable yet.
+Schema and architecture are settled. The M0 spike is in place: the bundled app opens the native
+folder picker, and `probe` extracts text, PDF, Office, image (OCR), and audio/video transcripts.
+There is no index or search yet.
 
-| Milestone | Scope |
-|---|---|
-| M0 — spike | Bundled app, folder picker, Speech auth, OCR, PDF, DOCX/XLSX, MP4 audio |
-| M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan |
-| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal |
-| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf |
+| Milestone | Scope | State |
+|---|---|---|
+| M0 — spike | Bundled app, folder picker, Speech auth, OCR, PDF, DOCX/XLSX, MP4 audio | done |
+| M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | next |
+| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | planned |
+| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | planned |
+
+## Try the spike
+
+```sh
+make bundle                       # dist/Findside.app, ad-hoc signed
+make fixtures                     # synthetic inputs in fixtures/generated/
+
+dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.pdf
+dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.png
+dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.xlsx
+
+# Media tests need the bundle identity; `open` also captures the output.
+open -n -W -a "$PWD/dist/Findside.app" \
+  --stdout /tmp/speech.out \
+  --args probe "$PWD/fixtures/generated/sample.mp4" --allow-network
+```
+
+`--allow-network` is a testing escape hatch. Indexing defaults to on-device recognition and skips
+media when local recognition is unavailable. On-device Speech also requires Dictation to be enabled
+in System Settings → Keyboard; without it, the framework reports "Siri and Dictation are disabled".
 
 ## Build
 
