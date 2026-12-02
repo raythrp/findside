@@ -1,0 +1,23 @@
+* text=auto eol=lf
+
+# Binary fixtures and app assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.heic binary
+*.tiff binary
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.pptx binary
+*.doc binary
+*.rtf binary
+*.wav binary
+*.m4a binary
+*.mp4 binary
+*.mov binary
+
+# Always diff these as text
+Cargo.lock text
+*.toml text
+*.sh text eol=lf

@@ -1,0 +1,110 @@
+# Decisions
+
+Short architecture decision records. Each entry says what was chosen and what it costs, so the
+trade-off does not have to be rediscovered later.
+
+## ADR-1: macOS only, native frameworks first
+
+**Decision.** Target macOS 15+ and build on `objc2-*` crates over Vision, Speech, PDFKit, AppKit,
+AVFoundation, and UniformTypeIdentifiers. Pure-Rust crates are used only where no native text API
+exists (`calamine` for spreadsheets, `zip` + `quick-xml` for PPTX) or for generic infrastructure.
+
+**Why.** OCR and transcription quality is the product. Apple's on-device models are already
+installed, require no model downloads, and keep content local.
+
+**Cost.** No portability. Objective-C FFI means `unsafe` and autorelease pools, and the toolchain
+must be tested on real macOS versions, not just in CI.
+
+## ADR-2: CLI first, packaged as a real `.app`
+
+**Decision.** The first interface is a CLI. The command on `PATH` is a shim that execs
+`Findside.app/Contents/MacOS/findside`.
+
+**Why.** Extraction quality and permissions are the risky parts; a GUI would hide them behind
+more code. The `.app` wrapper is not optional cosmetic packaging: TCC attributes speech permission
+to a bundle identity, and a bare binary has no `Info.plist` for `NSSpeechRecognitionUsageDescription`.
+
+**Cost.** Two artifacts to keep in sync (shim + bundle), and a codesigning step in the dev loop.
+
+## ADR-3: SQLite + FTS5 for storage and search
+
+**Decision.** One SQLite database in `~/Library/Application Support/Findside/index.sqlite`, WAL
+mode, FTS5 with an external-content table over `segments`.
+
+**Why.** Metadata, extracted text, ranking, and snippets in one transactional file. Deletion and
+incremental reindex are `DELETE`/`INSERT`, not index surgery. `rusqlite` bundles SQLite, so there
+is nothing for the user to install. A future `sqlite-vec` extension can add embeddings without a
+second store.
+
+**Considered.** Tantivy gives better ranking features but needs a separate metadata store and
+hand-written commit/delete/versioning logic. Plain-text sidecars are inspectable but have no
+ranking or consistency guarantees.
+
+**Cost.** FTS5's tokenizer choice is baked into the index; changing it later requires a reindex.
+
+## ADR-4: Latin-script tokenization only
+
+**Decision.** `unicode61 remove_diacritics 2`. English and other Latin-script content is the
+supported target. CJK content is not segmented correctly.
+
+**Why.** Smallest index and predictable bm25 behavior for the expected corpus.
+
+**Cost.** If CJK becomes a requirement, switch to the `trigram` tokenizer (or a dual-index scheme)
+and reindex from scratch. This was accepted knowingly.
+
+## ADR-5: Extraction happens at index time, never during search
+
+**Decision.** Selecting a folder starts a background indexing pipeline that extracts text, OCRs
+images, and transcribes media. Search only queries the index.
+
+**Why.** OCR and Speech are far too slow for query latency, and Speech tasks are rate-limited.
+Index-time work also makes results stable and repeatable.
+
+**Cost.** Results are only as fresh as the last index pass. Live file watching is deferred.
+
+## ADR-6: Video support is audio-track only, native containers only
+
+**Decision.** `mp4`, `mov`, and `m4v` contribute their audio track to the transcription pipeline.
+`mkv`, `avi`, and `webm` are skipped with an explicit reason. Frame OCR is off by default.
+
+**Why.** AVFoundation can demux the supported containers with no external tooling. Adding ffmpeg
+would break the native-frameworks constraint for a minority of files.
+
+**Cost.** Matroska users get no coverage. Frame OCR remains a future opt-in.
+
+## ADR-7: On-device Speech, chunked
+
+**Decision.** Export roughly 50-second M4A chunks with `AVAssetExportSession` and transcribe each
+with `SFSpeechURLRecognitionRequest` using `requiresOnDeviceRecognition = true` when supported.
+Chunk offsets are added back to timestamps. If a locale is not available on-device, the file is
+skipped rather than sent to Apple's servers.
+
+**Why.** Apple documents a ~1 minute practical ceiling per recognition task, and on-device
+recognition keeps personal audio local.
+
+**Cost.** More moving parts (export, chunk, cleanup) and approximate timestamps at boundaries.
+Transcribing hours of media is expensive; the pipeline needs a visible queue and a duration cap.
+
+## ADR-8: One global index, outside the selected folder
+
+**Decision.** The database is global and lives in Application Support. Folders are rows, not
+database locations. The app is unsandboxed for now; security-scoped bookmarks are a later concern.
+
+**Why.** Indexing a read-only volume still works, the user's folder is not polluted, and multiple
+folders are a schema row rather than a schema change.
+
+**Cost.** The index is not portable with the folder. Sandboxing later requires bookmarks and
+`startAccessingSecurityScopedResource`.
+
+## ADR-9: Split Office backends
+
+**Decision.** `.doc`/`.docx`/`.odt`/`.rtf` load through AppKit `NSAttributedString` on a
+main-thread executor. `.xlsx`/`.xls`/`.ods` use `calamine`. `.pptx` uses `zip` + `quick-xml`.
+Legacy `.ppt` is unsupported.
+
+**Why.** `NSAttributedString` is the only reader that handles legacy `.doc`, and it is already
+installed. Spreadsheets have no native text API. Slide XML is simple enough that a parser is
+cheaper than any dependency.
+
+**Cost.** AppKit document loading is not documented as thread-safe, so those calls need a main
+thread hop. HTML is deliberately excluded from that path because it can fetch remote resources.

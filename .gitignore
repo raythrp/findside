@@ -1,0 +1,35 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Local indexes — the real index lives in Application Support, never here
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Build and distribution artifacts
+/dist
+/Findside.app
+*.dmg
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Fixtures containing personal data must never be committed.
+# Generated fixtures are rebuilt by scripts/gen-fixtures.sh.
+/fixtures/private
+/fixtures/generated
+
+# Local environment
+.env
+.env.local
