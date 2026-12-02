@@ -1,0 +1,27 @@
+#!/bin/sh
+# Client-side guard for main.
+#
+# GitHub branch protection and rulesets are unavailable for private repos on a
+# free plan, so the two irreversible mistakes are blocked here instead:
+# deleting main, and force-pushing over it.
+set -eu
+
+protected=refs/heads/main
+zero=0000000000000000000000000000000000000000
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$remote_ref" = "$protected" ] || continue
+
+    if [ "$local_sha" = "$zero" ]; then
+        echo "pre-push: refusing to delete $protected" >&2
+        exit 1
+    fi
+
+    if [ "$remote_sha" != "$zero" ] && ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        echo "pre-push: refusing non-fast-forward update of $protected" >&2
+        echo "          merge origin/main into your branch and try again" >&2
+        exit 1
+    fi
+done
+
+exit 0

@@ -1,6 +1,9 @@
-.PHONY: check fmt clippy test build clean tcc-reset
+.PHONY: check fmt clippy test build clean hooks tcc-reset
 
 check: fmt clippy test
+
+hooks:
+	git config core.hooksPath scripts/hooks
 
 fmt:
 	cargo fmt --all -- --check

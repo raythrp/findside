@@ -23,6 +23,7 @@ Schema and architecture are settled; implementation starts with the M0 spike. No
 Requires macOS 15+, Xcode command line tools, and a current stable Rust toolchain.
 
 ```sh
+make hooks   # one-time: install the pre-push guard for main
 make check   # fmt + clippy + tests
 make build   # release binary
 ```
