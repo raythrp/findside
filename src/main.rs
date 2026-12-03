@@ -55,6 +55,9 @@ enum Command {
         /// Maximum frames OCR'd per video.
         #[arg(long, default_value_t = 600, value_name = "N")]
         max_video_frames: usize,
+        /// Don't re-process files currently listed as problems (skipped/error).
+        #[arg(long)]
+        skip_problems: bool,
         /// Emit newline-delimited progress events.
         #[arg(long)]
         json: bool,
@@ -125,6 +128,7 @@ fn run() -> Result<()> {
             no_video_ocr,
             video_frame_interval,
             max_video_frames,
+            skip_problems,
             json,
         } => {
             let folder = match folder {
@@ -139,6 +143,7 @@ fn run() -> Result<()> {
                 video_frames: !no_video_ocr,
                 video_frame_interval,
                 max_video_frames,
+                skip_problems,
             };
 
             if json {

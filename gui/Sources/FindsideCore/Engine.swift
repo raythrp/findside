@@ -83,12 +83,19 @@ public struct Engine: Sendable {
         }
     }
 
-    public func index(folder: URL, allowNetwork: Bool) -> AsyncThrowingStream<IndexEvent, Error> {
+    public func index(
+        folder: URL,
+        allowNetwork: Bool,
+        skipProblems: Bool = false
+    ) -> AsyncThrowingStream<IndexEvent, Error> {
         let cliURL = self.cliURL
         let global = globalArguments
         var arguments = global + ["index", "--folder", folder.path, "--json"]
         if allowNetwork {
             arguments.append("--allow-network")
+        }
+        if skipProblems {
+            arguments.append("--skip-problems")
         }
 
         return AsyncThrowingStream { continuation in

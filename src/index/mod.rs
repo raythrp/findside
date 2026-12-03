@@ -31,6 +31,8 @@ pub struct Options {
     pub video_frames: bool,
     pub video_frame_interval: f64,
     pub max_video_frames: usize,
+    /// Don't re-process files currently listed as problems (skipped/error).
+    pub skip_problems: bool,
 }
 
 #[derive(Default)]
@@ -144,8 +146,21 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
             kind: file.kind,
         });
 
+        let state = db.file_state(folder_id, &relative)?;
+
+        // When requested, leave files that are already listed as problems
+        // (skipped/error) untouched instead of re-processing them.
+        if options.skip_problems
+            && state
+                .as_ref()
+                .is_some_and(|state| state.status != Status::Indexed)
+        {
+            summary.skipped += 1;
+            continue;
+        }
+
         if !options.force
-            && let Some(state) = db.file_state(folder_id, &relative)?
+            && let Some(state) = &state
             && state.status == Status::Indexed
             && state.size == file.size
             && state.mtime_ns == file.mtime_ns
@@ -294,6 +309,7 @@ mod tests {
             video_frames: true,
             video_frame_interval: 2.0,
             max_video_frames: 600,
+            skip_problems: false,
         };
         let mut ignore = |_: Progress| {};
 
@@ -329,6 +345,7 @@ mod tests {
             video_frames: true,
             video_frame_interval: 2.0,
             max_video_frames: 600,
+            skip_problems: false,
         };
         let mut ignore = |_: Progress| {};
 
@@ -352,5 +369,61 @@ mod tests {
         let second = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(second.removed, 0);
         assert_eq!(db.stats().unwrap().skipped, 1);
+    }
+
+    #[test]
+    fn skip_problems_leaves_listed_problems_untouched() {
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("ok.txt"), "alpha").unwrap();
+        fs::write(folder.join("broken.txt"), "beta").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        // `index::run` canonicalizes the folder; use the same id.
+        let canonical = fs::canonicalize(&folder).unwrap();
+        let folder_id = db.upsert_folder(canonical.to_str().unwrap()).unwrap();
+        let base = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
+            skip_problems: false,
+        };
+        let mut ignore = |_: Progress| {};
+
+        // Index everything, then mark one file as a problem.
+        run(&db, &base, &mut ignore).unwrap();
+        db.record_status(
+            folder_id,
+            "broken.txt",
+            Kind::Text,
+            4,
+            1,
+            Status::Error,
+            Some("boom"),
+        )
+        .unwrap();
+
+        // Make the problem file look changed; it still must not be re-indexed.
+        fs::write(folder.join("broken.txt"), "gamma").unwrap();
+
+        let options = Options {
+            skip_problems: true,
+            ..base
+        };
+        let summary = run(&db, &options, &mut ignore).unwrap();
+
+        assert_eq!(summary.indexed, 0, "problem files are not re-indexed");
+        assert_eq!(summary.unchanged, 1, "clean files are still unchanged");
+        assert_eq!(summary.skipped, 1, "problem file counted, not re-extracted");
+
+        // The problem is preserved, not silently cleared.
+        let problems = db.problems(10).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].path.ends_with("broken.txt"));
+        assert_eq!(problems[0].status, Status::Error);
     }
 }

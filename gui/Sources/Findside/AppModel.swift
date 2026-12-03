@@ -299,7 +299,12 @@ final class AppModel: ObservableObject {
 
                 do {
                     // No `force`: only changed/new files are re-extracted.
-                    for try await _ in engine.index(folder: folder, allowNetwork: false) {
+                    // `skipProblems`: files listed as problems are left as-is.
+                    for try await _ in engine.index(
+                        folder: folder,
+                        allowNetwork: false,
+                        skipProblems: true
+                    ) {
                         if Task.isCancelled { break }
                     }
                 } catch {
