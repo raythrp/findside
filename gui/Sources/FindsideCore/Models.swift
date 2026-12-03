@@ -21,12 +21,16 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
     public let modified: String
     public let matchSource: String
     public let start: Double?
+    public let source: String?
     public let snippet: String?
     public let nameHighlight: String
     public let score: Double
 
     public var id: String { path }
     public var isNameMatch: Bool { matchSource == "name" }
+    public var isMedia: Bool { kind == "audio" || kind == "video" }
+    /// A timestamped hit in audio/video can open in-app playback.
+    public var isTimedMedia: Bool { isMedia && start != nil }
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -35,6 +39,7 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
         case modified
         case matchSource = "match"
         case start
+        case source
         case snippet
         case nameHighlight = "name_highlight"
         case score

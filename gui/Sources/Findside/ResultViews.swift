@@ -98,6 +98,17 @@ struct HitRow: View {
                             )
                     }
 
+                    if hit.isTimedMedia, let start = hit.start {
+                        Text(timeSourceLabel(start: start, source: hit.source))
+                            .font(.system(size: 9, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(Color.secondary.opacity(0.12))
+                            )
+                    }
+
                     Spacer(minLength: 12)
 
                     Text(KindAppearance.label(for: hit.kind))
@@ -123,6 +134,15 @@ struct HitRow: View {
         }
         .padding(.vertical, 5)
         .contentShape(Rectangle())
+    }
+
+    private func timeSourceLabel(start: Double, source: String?) -> String {
+        let time = TimeFormat.label(start)
+        switch source {
+        case "audio": return "\(time) · Spoken"
+        case "screen": return "\(time) · On screen"
+        default: return time
+        }
     }
 }
 

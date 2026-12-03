@@ -46,6 +46,15 @@ enum Command {
         /// Allow Apple's servers for Speech (testing only).
         #[arg(long)]
         allow_network: bool,
+        /// Disable on-screen text extraction for video.
+        #[arg(long)]
+        no_video_ocr: bool,
+        /// Seconds between sampled video frames for on-screen text.
+        #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
+        video_frame_interval: f64,
+        /// Maximum frames OCR'd per video.
+        #[arg(long, default_value_t = 600, value_name = "N")]
+        max_video_frames: usize,
         /// Emit newline-delimited progress events.
         #[arg(long)]
         json: bool,
@@ -113,6 +122,9 @@ fn run() -> Result<()> {
             folder,
             force,
             allow_network,
+            no_video_ocr,
+            video_frame_interval,
+            max_video_frames,
             json,
         } => {
             let folder = match folder {
@@ -124,6 +136,9 @@ fn run() -> Result<()> {
                 folder,
                 allow_network,
                 force,
+                video_frames: !no_video_ocr,
+                video_frame_interval,
+                max_video_frames,
             };
 
             if json {
@@ -190,6 +205,8 @@ struct JsonHit<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     snippet: Option<&'a str>,
     name_highlight: &'a str,
     score: f64,
@@ -235,6 +252,7 @@ fn run_search(
                     modified: &hit.modified,
                     matched: hit.matched.as_str(),
                     start: hit.start,
+                    source: hit.source.map(|source| source.as_str()),
                     snippet: hit.snippet.as_deref(),
                     name_highlight: &hit.name_highlight,
                     score: hit.score,
@@ -279,6 +297,10 @@ fn print_hits(query: &str, hits: &[search::Hit], elapsed: std::time::Duration) {
         if let Some(start) = hit.start {
             meta.push_str(" · ");
             meta.push_str(&time_label(start));
+            if let Some(source) = hit.source {
+                meta.push_str(" · ");
+                meta.push_str(source.label());
+            }
         }
         if hit.matched == search::MatchSource::Name {
             meta.push_str(" · name match");

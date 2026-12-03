@@ -10,26 +10,24 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
 use objc2::AnyThread;
-use objc2::rc::Retained;
 use objc2_av_foundation::{
     AVAsset, AVAssetExportPresetAppleM4A, AVAssetExportSession, AVAssetExportSessionStatus,
-    AVAssetTrack, AVAsynchronousKeyValueLoading, AVFileTypeAppleM4A, AVMediaTypeAudio, AVURLAsset,
+    AVFileTypeAppleM4A, AVMediaTypeAudio, AVURLAsset,
 };
 use objc2_core_media::{CMTime, CMTimeRange};
-use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_foundation::NSError;
 use objc2_speech::{
     SFSpeechRecognitionResult, SFSpeechRecognizer, SFSpeechRecognizerAuthorizationStatus,
     SFSpeechURLRecognitionRequest,
 };
 
-use super::util;
+use super::{media, util};
 
 /// Target clip length. On-device Speech can silently return only the last
 /// utterance of a longer URL request: a 2-minute file exported in 50-second
 /// clips stored only one sentence per clip, while 8-second clips captured the
 /// full recording. Keep clips short enough to avoid that truncation.
 const CHUNK_SECONDS: f64 = 8.0;
-const TIMESCALE: i32 = 600;
 
 pub struct Segment {
     pub start: f64,
@@ -67,11 +65,11 @@ pub fn transcribe(path: &Path, allow_network: bool) -> Result<Vec<Segment>> {
     let recognizer = unsafe { SFSpeechRecognizer::init(SFSpeechRecognizer::alloc()) }
         .context("Speech recognizer is unavailable")?;
 
-    let url = file_url(path)?;
+    let url = media::file_url(path)?;
     // SAFETY: The URL points at an existing media file.
     let asset = unsafe { AVURLAsset::assetWithURL(&url) };
     ensure_audio_track(&asset)?;
-    let duration = load_duration(&asset)?;
+    let duration = media::load_duration(&asset)?;
 
     let mut segments = Vec::new();
     let mut start = 0.0;
@@ -99,61 +97,10 @@ fn ensure_audio_track(asset: &AVAsset) -> Result<()> {
     // SAFETY: This is a framework-provided static.
     let media_type = unsafe { AVMediaTypeAudio }.context("audio media type is unavailable")?;
 
-    let (tx, rx) = channel();
-    let block = RcBlock::new(
-        move |tracks: *mut NSArray<AVAssetTrack>, error: *mut NSError| {
-            if !error.is_null() {
-                // SAFETY: The error pointer is valid for the callback.
-                let message = unsafe { (*error).localizedDescription().to_string() };
-                let _ = tx.send(Err(message));
-                return;
-            }
-            let count = if tracks.is_null() {
-                0
-            } else {
-                // SAFETY: The array pointer is valid for the callback.
-                unsafe { (*tracks).count() }
-            };
-            let _ = tx.send(Ok(count));
-        },
-    );
-
-    // SAFETY: The block outlives the asynchronous load request.
-    unsafe { asset.loadTracksWithMediaType_completionHandler(media_type, &block) };
-
-    let count = util::wait_for(&rx, Duration::from_secs(30))
-        .context("timed out inspecting media tracks")?
-        .map_err(|message| anyhow::anyhow!("could not inspect media tracks: {message}"))?;
-
-    if count == 0 {
+    if media::track_count(asset, media_type)? == 0 {
         bail!("file has no audio track to transcribe");
     }
     Ok(())
-}
-
-/// Load the asset duration asynchronously.
-///
-/// Reading `duration` right after creating an `AVURLAsset` can return zero for
-/// longer files, because the value has not been loaded yet.
-fn load_duration(asset: &AVAsset) -> Result<f64> {
-    let key = NSString::from_str("duration");
-    let keys = NSArray::from_slice(&[&*key]);
-
-    let (tx, rx) = channel();
-    let block = RcBlock::new(move || {
-        let _ = tx.send(());
-    });
-    // SAFETY: The block only sends on a channel and outlives the load request.
-    unsafe { asset.loadValuesAsynchronouslyForKeys_completionHandler(&keys, Some(&block)) };
-
-    util::wait_for(&rx, Duration::from_secs(30)).context("timed out loading media duration")?;
-
-    // SAFETY: The completion handler fired, so the value is available.
-    let duration = unsafe { asset.duration().seconds() };
-    if !duration.is_finite() || duration <= 0.0 {
-        bail!("could not determine media duration");
-    }
-    Ok(duration)
 }
 
 fn ensure_authorization() -> Result<()> {
@@ -183,7 +130,7 @@ fn ensure_authorization() -> Result<()> {
 
 fn export_clip(asset: &AVAsset, start: f64, length: f64) -> Result<PathBuf> {
     let output = temp_clip_path();
-    let output_url = file_url(&output)?;
+    let output_url = media::file_url(&output)?;
 
     // SAFETY: `asset` is a live media asset and the preset is an AppKit constant.
     let session = unsafe {
@@ -196,8 +143,8 @@ fn export_clip(asset: &AVAsset, start: f64, length: f64) -> Result<PathBuf> {
         session.setOutputURL(Some(&output_url));
         session.setOutputFileType(AVFileTypeAppleM4A);
         session.setTimeRange(CMTimeRange::new(
-            CMTime::with_seconds(start, TIMESCALE),
-            CMTime::with_seconds(length, TIMESCALE),
+            CMTime::with_seconds(start, media::TIMESCALE),
+            CMTime::with_seconds(length, media::TIMESCALE),
         ));
     }
 
@@ -235,7 +182,7 @@ fn recognize_clip(
     length: f64,
     allow_network: bool,
 ) -> Result<String> {
-    let url = file_url(clip)?;
+    let url = media::file_url(clip)?;
     // SAFETY: The URL points at the exported clip.
     let request = unsafe {
         SFSpeechURLRecognitionRequest::initWithURL(SFSpeechURLRecognitionRequest::alloc(), &url)
@@ -293,11 +240,4 @@ fn temp_clip_path() -> PathBuf {
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("findside-{}-{nanos}-{seq}.m4a", std::process::id()))
-}
-
-fn file_url(path: &Path) -> Result<Retained<NSURL>> {
-    let path = path
-        .to_str()
-        .with_context(|| format!("path is not valid UTF-8: {}", path.display()))?;
-    Ok(NSURL::fileURLWithPath(&NSString::from_str(path)))
 }

@@ -20,6 +20,9 @@ struct DetailView: View {
             .sheet(isPresented: $model.showingProblems) {
                 ProblemsSheet(model: model)
             }
+            .sheet(item: $model.player) { player in
+                PlayerView(title: player.title, url: player.url, start: player.start)
+            }
             .alert(item: $model.alert) { alert in
                 Alert(
                     title: Text(alert.title),
@@ -79,12 +82,15 @@ struct DetailView: View {
                         HitRow(hit: hit)
                             .tag(hit.id)
                             .contextMenu {
-                                Button("Open") { model.open(hit) }
+                                if hit.isTimedMedia {
+                                    Button(playTitle(for: hit)) { model.play(hit) }
+                                }
+                                Button("Open in Default App") { model.open(hit) }
                                 Button("Show in Finder") { model.reveal(hit) }
                             }
                             .simultaneousGesture(
                                 TapGesture(count: 2).onEnded {
-                                    model.open(hit)
+                                    model.openResult(hit)
                                 }
                             )
                     }
@@ -99,6 +105,11 @@ struct DetailView: View {
                 }
             }
         }
+    }
+
+    private func playTitle(for hit: SearchHit) -> String {
+        guard let start = hit.start else { return "Play" }
+        return "Play from \(TimeFormat.label(start))"
     }
 
     private var filterBar: some View {
@@ -247,6 +258,10 @@ struct DetailView: View {
             Spacer()
 
             if model.selectedHit != nil {
+                if model.selectedHit?.isTimedMedia == true {
+                    Button("Play") { model.playSelected() }
+                        .controlSize(.small)
+                }
                 Button("Open") { model.openSelected() }
                     .controlSize(.small)
                 Button("Reveal") { model.revealSelected() }

@@ -30,6 +30,12 @@ struct FindsideApp: App {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(model.selectedHit == nil)
 
+                Button("Play Selected") {
+                    model.playSelected()
+                }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(model.selectedHit?.isTimedMedia != true)
+
                 Button("Show Selected in Finder") {
                     model.revealSelected()
                 }

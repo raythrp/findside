@@ -13,6 +13,7 @@ use rusqlite::{params_from_iter, types::Value};
 
 use crate::extract::Kind;
 use crate::index::Db;
+use crate::pipeline::Source;
 
 pub use query::Query;
 
@@ -46,6 +47,7 @@ pub struct Hit {
     pub kind: Kind,
     pub modified: String,
     pub start: Option<f64>,
+    pub source: Option<Source>,
     pub snippet: Option<String>,
     pub name_highlight: String,
     pub matched: MatchSource,
@@ -110,6 +112,7 @@ pub fn run(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
 WITH hits AS (
     SELECT s.file_id,
            s.start,
+           s.source,
            snippet(segments_fts, 1, char(1), char(2), '…', {SNIPPET_TOKENS}) AS snippet,
            highlight(segments_fts, 0, char(1), char(2)) AS name_highlight,
            bm25(segments_fts, 12.0, 1.0) AS score,
@@ -130,6 +133,7 @@ best AS (
 )
 SELECT b.file_id,
        b.start,
+       b.source,
        b.snippet,
        b.name_highlight,
        b.name_match,
@@ -158,13 +162,14 @@ LIMIT ?{limit_param}
             row.get::<_, Option<f64>>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
-            row.get::<_, i64>(4)? != 0,
-            row.get::<_, f64>(5)?,
-            row.get::<_, String>(6)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)? != 0,
+            row.get::<_, f64>(6)?,
             row.get::<_, String>(7)?,
             row.get::<_, String>(8)?,
             row.get::<_, String>(9)?,
             row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
         ))
     })?;
 
@@ -172,6 +177,7 @@ LIMIT ?{limit_param}
     for row in rows {
         let (
             start,
+            source,
             snippet,
             name_highlight,
             name_match,
@@ -196,6 +202,7 @@ LIMIT ?{limit_param}
             kind,
             modified,
             start: content_match.then_some(start).flatten(),
+            source: content_match.then(|| Source::from_str(&source)).flatten(),
             snippet: (content_match && !snippet.is_empty()).then_some(snippet),
             name_highlight,
             matched: if name_match {
@@ -229,6 +236,7 @@ mod tests {
     fn segment(text: &str) -> Segment {
         Segment {
             start: None,
+            source: None,
             text: text.to_string(),
         }
     }

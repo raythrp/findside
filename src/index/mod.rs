@@ -28,6 +28,9 @@ pub struct Options {
     pub folder: PathBuf,
     pub allow_network: bool,
     pub force: bool,
+    pub video_frames: bool,
+    pub video_frame_interval: f64,
+    pub max_video_frames: usize,
 }
 
 #[derive(Default)]
@@ -65,6 +68,12 @@ pub enum Progress {
 
 pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Result<Summary> {
     let started = Instant::now();
+    let extract_options = pipeline::Options {
+        allow_network: options.allow_network,
+        video_frames: options.video_frames,
+        video_frame_interval: options.video_frame_interval,
+        max_video_frames: options.max_video_frames,
+    };
 
     let folder = std::fs::canonicalize(&options.folder).map_err(|err| {
         anyhow::anyhow!(
@@ -140,12 +149,13 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
             && state.status == Status::Indexed
             && state.size == file.size
             && state.mtime_ns == file.mtime_ns
+            && state.extractor_version == db::extractor_version(file.kind)
         {
             summary.unchanged += 1;
             continue;
         }
 
-        if file.kind.is_media() {
+        if matches!(file.kind, Kind::Audio) {
             if !media_checked {
                 media_checked = true;
                 if let Err(err) = macos::audio::check_available(options.allow_network) {
@@ -167,7 +177,7 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
             }
         }
 
-        match pipeline::extract(&file.absolute, file.kind, options.allow_network) {
+        match pipeline::extract(&file.absolute, file.kind, &extract_options) {
             Ok(extraction) if !extraction.is_empty() => {
                 summary.segments += extraction.segments.len();
                 summary.chars += extraction.char_count();
@@ -281,6 +291,9 @@ mod tests {
             folder: folder.clone(),
             allow_network: false,
             force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
         };
         let mut ignore = |_: Progress| {};
 
@@ -313,6 +326,9 @@ mod tests {
             folder: folder.clone(),
             allow_network: false,
             force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
         };
         let mut ignore = |_: Progress| {};
 

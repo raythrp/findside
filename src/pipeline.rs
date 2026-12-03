@@ -1,19 +1,49 @@
 //! One extraction pipeline shared by `probe` and the indexer.
 //!
 //! Each file becomes a list of segments. Text-like files produce a single
-//! segment; PDFs produce one segment per page; audio and video produce one
-//! segment per recognized chunk. The indexer stores segments individually so
-//! FTS5 can rank and snippet them.
+//! segment; PDFs produce one segment per page; audio, video, and video frames
+//! produce one segment per recognized chunk or distinct on-screen text.
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::extract::Kind;
 use crate::macos;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Audio,
+    Screen,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Audio => "audio",
+            Source::Screen => "screen",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "audio" => Some(Source::Audio),
+            "screen" => Some(Source::Screen),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Audio => "spoken",
+            Source::Screen => "on screen",
+        }
+    }
+}
+
 pub struct Segment {
     pub start: Option<f64>,
+    pub source: Option<Source>,
     pub text: String,
 }
 
@@ -27,6 +57,39 @@ pub enum Detail {
     Pdf { pages: usize },
     Image { lines: usize, mean_confidence: f32 },
     Media,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub allow_network: bool,
+    pub video_frames: bool,
+    pub video_frame_interval: f64,
+    pub max_video_frames: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            allow_network: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
+        }
+    }
+}
+
+impl Options {
+    pub fn validate(&self) -> Result<()> {
+        if self.video_frames
+            && self.video_frame_interval.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        {
+            bail!("video frame interval must be greater than zero");
+        }
+        if self.video_frames && self.max_video_frames == 0 {
+            bail!("maximum video frames must be at least 1");
+        }
+        Ok(())
+    }
 }
 
 impl Extraction {
@@ -52,7 +115,8 @@ impl Extraction {
     }
 }
 
-pub fn extract(path: &Path, kind: Kind, allow_network: bool) -> Result<Extraction> {
+pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction> {
+    options.validate()?;
     match kind {
         Kind::Text => {
             let text = std::fs::read_to_string(path)
@@ -66,6 +130,7 @@ pub fn extract(path: &Path, kind: Kind, allow_network: bool) -> Result<Extractio
                 .into_iter()
                 .map(|page| Segment {
                     start: None,
+                    source: None,
                     text: page.text,
                 })
                 .collect();
@@ -101,32 +166,122 @@ pub fn extract(path: &Path, kind: Kind, allow_network: bool) -> Result<Extractio
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(Extraction {
-                segments: vec![Segment { start: None, text }],
+                segments: vec![Segment {
+                    start: None,
+                    source: None,
+                    text,
+                }],
                 detail: Detail::Image {
                     lines: count,
                     mean_confidence,
                 },
             })
         }
-        Kind::Audio | Kind::Video => {
-            let segments = macos::audio::transcribe(path, allow_network)?;
-            Ok(Extraction {
-                segments: segments
-                    .into_iter()
-                    .map(|segment| Segment {
-                        start: Some(segment.start),
-                        text: segment.text,
-                    })
-                    .collect(),
-                detail: Detail::Media,
-            })
+        Kind::Audio => {
+            let segments = macos::audio::transcribe(path, options.allow_network)?;
+            Ok(media(segments, Source::Audio))
         }
+        Kind::Video => extract_video(path, options),
+    }
+}
+
+fn extract_video(path: &Path, options: &Options) -> Result<Extraction> {
+    let mut segments = Vec::new();
+    let mut audio_error = None;
+
+    if macos::media::has_audio_track(path).unwrap_or(false) {
+        match macos::audio::transcribe(path, options.allow_network) {
+            Ok(audio) => segments.extend(audio_segments(audio)),
+            Err(err) => audio_error = Some(err),
+        }
+    }
+
+    if options.video_frames {
+        let frames = macos::video::frames(
+            path,
+            &macos::video::FrameOptions {
+                interval: options.video_frame_interval,
+                max_frames: options.max_video_frames,
+            },
+        );
+        match frames {
+            Ok(frames) => segments.extend(screen_segments(frames)),
+            // Keep a usable audio transcript when frame extraction fails.
+            Err(_) if !segments.is_empty() => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    if segments.is_empty() {
+        // With frame OCR disabled, surface the audio failure. With it enabled,
+        // an empty result is just a video with no recognizable content.
+        if !options.video_frames
+            && let Some(err) = audio_error
+        {
+            return Err(err);
+        }
+        return Ok(Extraction {
+            segments,
+            detail: Detail::Media,
+        });
+    }
+
+    segments.sort_by(|a, b| {
+        a.start
+            .unwrap_or(0.0)
+            .partial_cmp(&b.start.unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(Extraction {
+        segments,
+        detail: Detail::Media,
+    })
+}
+
+fn audio_segments(segments: Vec<macos::audio::Segment>) -> Vec<Segment> {
+    segments
+        .into_iter()
+        .map(|segment| Segment {
+            start: Some(segment.start),
+            source: Some(Source::Audio),
+            text: segment.text,
+        })
+        .collect()
+}
+
+fn screen_segments(segments: Vec<macos::video::Segment>) -> Vec<Segment> {
+    segments
+        .into_iter()
+        .map(|segment| Segment {
+            start: Some(segment.start),
+            source: Some(Source::Screen),
+            text: segment.text,
+        })
+        .collect()
+}
+
+fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
+    Extraction {
+        segments: segments
+            .into_iter()
+            .map(|segment| Segment {
+                start: Some(segment.start),
+                source: Some(source),
+                text: segment.text,
+            })
+            .collect(),
+        detail: Detail::Media,
     }
 }
 
 fn plain(text: String, detail: Detail) -> Extraction {
     Extraction {
-        segments: vec![Segment { start: None, text }],
+        segments: vec![Segment {
+            start: None,
+            source: None,
+            text,
+        }],
         detail,
     }
 }

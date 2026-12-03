@@ -62,15 +62,18 @@ Index-time work also makes results stable and repeatable.
 
 **Cost.** Results are only as fresh as the last index pass. Live file watching is deferred.
 
-## ADR-6: Video support is audio-track only, native containers only
+## ADR-6: Video support is native containers only, with frame OCR
 
-**Decision.** `mp4`, `mov`, and `m4v` contribute their audio track to the transcription pipeline.
-`mkv`, `avi`, and `webm` are skipped with an explicit reason. Frame OCR is off by default.
+**Decision.** `mp4`, `mov`, and `m4v` contribute audio-track transcription *and* on-screen text.
+`mkv`, `avi`, and `webm` are skipped with an explicit reason. Frame OCR is on by default and does
+not require Speech; a silent video is indexed from frames alone. `mkv`/`avi`/`webm` are not routed
+through any external decoder.
 
 **Why.** AVFoundation can demux the supported containers with no external tooling. Adding ffmpeg
 would break the native-frameworks constraint for a minority of files.
 
-**Cost.** Matroska users get no coverage. Frame OCR remains a future opt-in.
+**Cost.** Matroska users get no coverage. Video OCR costs more CPU than audio-only and is bounded
+(see ADR-16).
 
 ## ADR-7: On-device Speech, chunked
 
@@ -215,3 +218,49 @@ child, so a partially written SQLite transaction rolls back; already committed f
 The app is unsandboxed and ad-hoc signed. A TCC spike confirmed that the CLI child inherits the
 Findside bundle's Speech attribution; a future sandbox or helper redesign must re-check that,
 because a separately registered helper would get its own grant.
+
+## ADR-16: Video on-screen text via sampled frame OCR, timestamped playback
+
+**Decision.** Video gets its own extractor. `AVAssetImageGenerator` samples frames across the whole
+duration at ~2-second intervals, applies preferred track transform, downscales to 1920px, and runs
+the same Vision OCR used for images (`recognize_cgimage`). Consecutive frames whose normalized text
+is unchanged are merged; only distinct text is stored. Each segment keeps `start` set to the actual
+frame time and `source = 'screen'`; audio transcripts keep `source = 'audio'`. Audio transcription is
+retained when a video has an audio track; a silent video is not an error. A per-file frame cap
+(~600) bounds cost and spreads samples to cover the duration. A video with neither audio text nor
+on-screen text is recorded `skipped: no extractable text`. On-device only; no new permissions.
+
+**Why.** On-screen text is often the only content in screencasts and silent recordings. Reusing
+Vision OCR avoids a second OCR backend. Sampling every ~2s is a practical recall/cost tradeoff;
+dedup keeps static screens from filling the index. `start` already existed for audio timestamps.
+
+**Cost.** OCR per frame is CPU-heavy; coverage is approximate and can miss brief text between
+samples. OCR errors on busy frames are tolerated; a frame that cannot be decoded is skipped, and
+only a video where no frame can be read at all errors.
+
+## ADR-17: Database v3, per-extractor version, segment source
+
+**Decision.** Schema v3 adds `segments.source` (`audio` / `screen` / empty) and a per-file
+`files.extractor_version`. A migration chain runs v1→v2→v3. Each kind has its own extractor
+version; the document and audio versions are unchanged from v2, while video is bumped, so existing
+unchanged videos re-extract once on the next run without re-OCRing documents or re-transcribing
+audio. `--force` still forces a full re-extract. `source` is exposed in `search --json`; ranking is
+unchanged.
+
+**Why.** A new extractor must invalidate only the kind it affects. A schema migration is safer than
+asking users to rebuild the index, and re-extracting everything would waste Speech budget.
+
+**Cost.** One-time re-OCR of existing videos on upgrade. Source is a flat label; per-segment
+confidence is not stored.
+
+## ADR-18: In-app AVKit timestamp playback
+
+**Decision.** Timed media results show `0:50 · On screen` or `0:50 · Spoken`. Double-click (or
+**Play**) opens a native AVKit `VideoPlayer` sheet that seeks to `max(0, start - 2s)` and plays.
+**Open in Default App** remains in the context menu; the CLI still has `--open`/`--reveal`.
+`NSWorkspace.open` cannot seek, so in-app playback is used for the precise moment.
+
+**Why.** Precise timestamps are only useful if the user can land on them. Native AVKit needs no
+extra permission and no bundled player.
+
+**Cost.** Two playback paths to maintain; the sheet does not share state with an external app.

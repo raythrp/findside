@@ -17,7 +17,14 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
     println!("path: {}", path.display());
     println!("kind: {}", kind.label());
 
-    let extraction = pipeline::extract(path, kind, allow_network)?;
+    let extraction = pipeline::extract(
+        path,
+        kind,
+        &pipeline::Options {
+            allow_network,
+            ..pipeline::Options::default()
+        },
+    )?;
 
     match &extraction.detail {
         Detail::Pdf { pages } => {
@@ -41,7 +48,17 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
         Detail::Media => {
             println!("segments: {}", extraction.segments.len());
             for segment in &extraction.segments {
-                println!("[{:>7.1}s] {}", segment.start.unwrap_or(0.0), segment.text);
+                let source = segment.source.map(|source| source.label()).unwrap_or("");
+                println!(
+                    "[{:>7.1}s] {}{}",
+                    segment.start.unwrap_or(0.0),
+                    if source.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{source}: ")
+                    },
+                    segment.text
+                );
             }
         }
         Detail::Plain => print_text(&extraction.joined_text()),

@@ -1,10 +1,12 @@
 pub mod actions;
 pub mod audio;
+pub mod media;
 pub mod ocr;
 pub mod office;
 pub mod pdf;
 pub mod picker;
 pub mod util;
+pub mod video;
 
 use anyhow::{Context, Result};
 use objc2::MainThreadMarker;

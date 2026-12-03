@@ -57,6 +57,22 @@ final class ModelDecodingTests: XCTestCase {
         )
     }
 
+    func testDecodesTimestampedMediaSource() throws {
+        let json = """
+            {"query":"lulu","count":1,"elapsed_ms":1,"results":[
+              {"path":"/tmp/trailer.mp3","name":"trailer.mp3","kind":"audio",
+               "modified":"2026-01-02","match":"content","start":18.4,"source":"audio",
+               "snippet":"Scream for \\u0001Lulu\\u0002","name_highlight":"trailer.mp3","score":-1.0}
+            ]}
+            """
+        let response = try JSONDecoder().decode(SearchResponse.self, from: Data(json.utf8))
+        let hit = try XCTUnwrap(response.results.first)
+        XCTAssertEqual(hit.start, 18.4)
+        XCTAssertEqual(hit.source, "audio")
+        XCTAssertTrue(hit.isMedia)
+        XCTAssertTrue(hit.isTimedMedia)
+    }
+
     func testDecodesEmptyStatusWhenIndexIsMissing() throws {
         let json = #"{"index":"/tmp/index.sqlite","exists":false}"#
         let status = try JSONDecoder().decode(StatusResponse.self, from: Data(json.utf8))

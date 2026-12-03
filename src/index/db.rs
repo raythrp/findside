@@ -11,7 +11,22 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::extract::Kind;
 use crate::pipeline::Segment;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Bump a version when its extractor starts producing different segments.
+/// Existing rows default to 0, so only extractors that actually changed need
+/// their version raised. Unchanged media is then re-extracted without forcing
+/// a full document pass.
+const DOCUMENT_EXTRACTOR_VERSION: i64 = 0;
+const AUDIO_EXTRACTOR_VERSION: i64 = 0;
+const VIDEO_EXTRACTOR_VERSION: i64 = 1;
+pub fn extractor_version(kind: Kind) -> i64 {
+    match kind {
+        Kind::Audio => AUDIO_EXTRACTOR_VERSION,
+        Kind::Video => VIDEO_EXTRACTOR_VERSION,
+        _ => DOCUMENT_EXTRACTOR_VERSION,
+    }
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -26,12 +41,13 @@ CREATE TABLE IF NOT EXISTS files (
     folder_id   INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
     path        TEXT NOT NULL,
     name        TEXT NOT NULL,
-    kind        TEXT NOT NULL,
-    size        INTEGER NOT NULL,
-    mtime_ns    INTEGER NOT NULL,
-    status      TEXT NOT NULL,
-    skip_reason TEXT,
-    indexed_at  INTEGER,
+    kind              TEXT NOT NULL,
+    size              INTEGER NOT NULL,
+    mtime_ns          INTEGER NOT NULL,
+    status            TEXT NOT NULL,
+    skip_reason       TEXT,
+    indexed_at        INTEGER,
+    extractor_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE(folder_id, path)
 );
 
@@ -42,6 +58,7 @@ CREATE TABLE IF NOT EXISTS segments (
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     seq     INTEGER NOT NULL,
     start   REAL,
+    source  TEXT NOT NULL DEFAULT '',
     name    TEXT NOT NULL,
     text    TEXT NOT NULL
 );
@@ -126,6 +143,7 @@ pub struct FileState {
     pub size: i64,
     pub mtime_ns: i64,
     pub status: Status,
+    pub extractor_version: i64,
 }
 
 #[derive(Default, Debug)]
@@ -189,7 +207,11 @@ impl Db {
                 conn.execute_batch(SCHEMA)?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            1 => migrate_v1_to_v2(&conn)?,
+            1 => {
+                migrate_v1_to_v2(&conn)?;
+                migrate_v2_to_v3(&conn)?;
+            }
+            2 => migrate_v2_to_v3(&conn)?,
             _ => {}
         }
 
@@ -225,7 +247,7 @@ impl Db {
         let state = self
             .conn
             .query_row(
-                "SELECT size, mtime_ns, status FROM files
+                "SELECT size, mtime_ns, status, extractor_version FROM files
                  WHERE folder_id = ?1 AND path = ?2",
                 params![folder_id, path],
                 |row| {
@@ -233,16 +255,20 @@ impl Db {
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()?;
 
-        Ok(state.map(|(size, mtime_ns, status)| FileState {
-            size,
-            mtime_ns,
-            status: Status::from_str(&status),
-        }))
+        Ok(
+            state.map(|(size, mtime_ns, status, extractor_version)| FileState {
+                size,
+                mtime_ns,
+                status: Status::from_str(&status),
+                extractor_version,
+            }),
+        )
     }
 
     /// Record a file that produced no searchable text, such as a skipped or
@@ -261,13 +287,22 @@ impl Db {
         debug_assert_ne!(status, Status::Indexed);
         let tx = self.conn.unchecked_transaction()?;
         let id = upsert_file(
-            &tx, folder_id, path, kind, size, mtime_ns, status, reason, None,
+            &tx,
+            folder_id,
+            path,
+            kind,
+            size,
+            mtime_ns,
+            status,
+            reason,
+            None,
+            extractor_version(kind),
         )?;
         tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
         // Keep the filename searchable even when the file produced no text.
         tx.execute(
-            "INSERT INTO segments (file_id, seq, start, name, text)
-             VALUES (?1, -1, NULL, ?2, '')",
+            "INSERT INTO segments (file_id, seq, start, source, name, text)
+             VALUES (?1, -1, NULL, '', ?2, '')",
             params![id, file_name(path)],
         )?;
         tx.commit()?;
@@ -297,16 +332,24 @@ impl Db {
             Status::Indexed,
             None,
             Some(super::now()),
+            extractor_version(kind),
         )?;
         tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
         {
             let name = file_name(path);
             let mut insert = tx.prepare(
-                "INSERT INTO segments (file_id, seq, start, name, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO segments (file_id, seq, start, source, name, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for (seq, segment) in segments.iter().enumerate() {
-                insert.execute(params![id, seq as i64, segment.start, name, segment.text])?;
+                insert.execute(params![
+                    id,
+                    seq as i64,
+                    segment.start,
+                    segment.source.map(|source| source.as_str()).unwrap_or(""),
+                    name,
+                    segment.text
+                ])?;
             }
         }
         tx.commit()?;
@@ -467,7 +510,20 @@ fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
         "INSERT INTO segments_fts(segments_fts) VALUES('rebuild')",
         [],
     )?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", 2)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Upgrade a v2 index with media metadata. Existing files start at extractor
+/// version 0, so the next run re-extracts them once without a full rescan.
+fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE files ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE segments ADD COLUMN source TEXT NOT NULL DEFAULT '';",
+    )?;
+    tx.pragma_update(None, "user_version", 3)?;
     tx.commit()?;
     Ok(())
 }
@@ -491,11 +547,13 @@ fn upsert_file(
     status: Status,
     reason: Option<&str>,
     indexed_at: Option<i64>,
+    extractor_version: i64,
 ) -> Result<i64> {
     conn.query_row(
         "INSERT INTO files
-             (folder_id, path, name, kind, size, mtime_ns, status, skip_reason, indexed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             (folder_id, path, name, kind, size, mtime_ns, status, skip_reason, indexed_at,
+              extractor_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(folder_id, path) DO UPDATE SET
              name = excluded.name,
              kind = excluded.kind,
@@ -503,7 +561,8 @@ fn upsert_file(
              mtime_ns = excluded.mtime_ns,
              status = excluded.status,
              skip_reason = excluded.skip_reason,
-             indexed_at = excluded.indexed_at
+             indexed_at = excluded.indexed_at,
+             extractor_version = excluded.extractor_version
          RETURNING id",
         params![
             folder_id,
@@ -514,7 +573,8 @@ fn upsert_file(
             mtime_ns,
             status.as_str(),
             reason,
-            indexed_at
+            indexed_at,
+            extractor_version
         ],
         |row| row.get(0),
     )
@@ -528,6 +588,7 @@ mod tests {
     fn segment(text: &str) -> Segment {
         Segment {
             start: None,
+            source: None,
             text: text.to_string(),
         }
     }
@@ -594,7 +655,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);

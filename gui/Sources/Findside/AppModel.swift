@@ -115,6 +115,7 @@ final class AppModel: ObservableObject {
     }
 
     @Published var selection: SearchHit.ID?
+    @Published var player: PlayerState?
     @Published var showingProblems = false
     @Published var indexing: IndexingState?
     @Published var alert: AlertState?
@@ -386,6 +387,33 @@ final class AppModel: ObservableObject {
                 message: "No application claimed \(url.lastPathComponent)."
             )
         }
+    }
+
+    /// Double-click / Play: timed media opens in-app at the matching moment.
+    func openResult(_ hit: SearchHit) {
+        if hit.isTimedMedia {
+            play(hit)
+        } else {
+            open(hit)
+        }
+    }
+
+    /// Open a result in the in-app AVKit player, seeking near the hit.
+    func play(_ hit: SearchHit) {
+        let url = URL(fileURLWithPath: hit.path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alert = AlertState(
+                title: "File not found",
+                message: "\(hit.path) has moved or been deleted since it was indexed."
+            )
+            return
+        }
+        player = PlayerState(url: url, title: hit.name, start: hit.start)
+    }
+
+    func playSelected() {
+        guard let hit = selectedHit else { return }
+        play(hit)
     }
 
     func reveal(_ hit: SearchHit) {
