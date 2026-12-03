@@ -184,14 +184,19 @@ LIMIT ?{limit_param}
         ) = row?;
         let kind = Kind::from_key(&kind)
             .with_context(|| format!("index contains an unknown file kind: {kind}"))?;
+
+        // A filename-only match still produces a snippet window of unhighlighted
+        // text. Suppress it so a media name match does not look like the first
+        // sentence is the entire transcript.
+        let content_match = snippet.contains(HIGHLIGHT_OPEN);
         let snippet = collapse_whitespace(&snippet);
         hits.push(Hit {
             path: Path::new(&folder).join(&relative),
             name,
             kind,
             modified,
-            start,
-            snippet: (!snippet.is_empty()).then_some(snippet),
+            start: content_match.then_some(start).flatten(),
+            snippet: (content_match && !snippet.is_empty()).then_some(snippet),
             name_highlight,
             matched: if name_match {
                 MatchSource::Name
@@ -306,6 +311,10 @@ mod tests {
         assert_eq!(hits[0].name, "budget.pdf");
         assert_eq!(hits[0].matched, MatchSource::Name);
         assert!(render_highlight(&hits[0].name_highlight).contains("[budget]"));
+        assert!(
+            hits[0].snippet.is_none(),
+            "a filename-only match must not show unrelated content"
+        );
         assert_eq!(hits[1].name, "notes.txt");
         assert_eq!(hits[1].matched, MatchSource::Content);
     }
