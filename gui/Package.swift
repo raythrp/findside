@@ -13,7 +13,8 @@ let package = Package(
         .executableTarget(
             name: "Findside",
             dependencies: ["FindsideCore"],
-            path: "Sources/Findside"
+            path: "Sources/Findside",
+            linkerSettings: [.linkedFramework("AVKit")]
         ),
         .testTarget(
             name: "FindsideCoreTests",
