@@ -9,16 +9,16 @@ path in the extraction pipeline.
 
 ## Status
 
-The index core is in place. `index` walks a folder, extracts every supported file into SQLite, and
-resumes from the previous run. `status` reports what the index contains. Search is the next
-milestone; until then, queries can be run directly against the FTS5 table with `sqlite3`.
+`index` walks a folder, extracts every supported file into SQLite, and resumes from the previous
+run. `search` queries the FTS5 index with bm25 ranking and snippets. `status` reports what the index
+contains. Hardening is next.
 
 | Milestone | Scope | State |
 |---|---|---|
 | M0 — spike | Bundled app, folder picker, Speech auth, OCR, PDF, DOCX/XLSX, MP4 audio | done |
 | M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | done |
-| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | next |
-| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | planned |
+| M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | done |
+| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | next |
 
 ## Try it
 
@@ -29,6 +29,11 @@ make fixtures                     # synthetic inputs in fixtures/generated/
 # Index a folder (opens the folder picker when --folder is omitted).
 dist/Findside.app/Contents/MacOS/findside index --folder fixtures/generated
 dist/Findside.app/Contents/MacOS/findside status
+
+# Search contents, with optional filters and JSON output.
+dist/Findside.app/Contents/MacOS/findside search zebracorn
+dist/Findside.app/Contents/MacOS/findside search "type:pdf after:2025-01-01 invoice"
+dist/Findside.app/Contents/MacOS/findside search "quarterly report" --json
 
 # Inspect one file without touching the index.
 dist/Findside.app/Contents/MacOS/findside probe fixtures/generated/sample.pdf
@@ -78,14 +83,33 @@ findside index                      # opens the native folder picker
 findside index --folder ~/Documents # no picker, useful for scripts
 findside index --force              # ignore size/mtime and re-extract
 findside status                     # folders, file counts, index size
+
+findside search "quarterly report"                    # ranked hits with snippets
+findside search "type:pdf after:2025-01-01 invoice"   # filters plus terms
+findside search "zebra* -draft" --limit 5             # prefix and exclusion
+findside search "invoice" --json                      # machine-readable output
+findside search "invoice" --reveal                    # all hits in Finder
+findside search "invoice" --open                      # best hit in its app
 ```
 
-Planned for M2:
+### Search syntax
 
-```sh
-findside search "quarterly report"  # ranked content hits with snippets
-findside search "type:pdf after:2025-01-01 invoice" --json
-```
+| Syntax | Meaning |
+|---|---|
+| `invoice report` | both terms must appear |
+| `"quarterly report"` | exact phrase |
+| `invoic*` | prefix match (alphanumeric terms only) |
+| `-draft` | exclude a term |
+| `type:pdf` / `type:pdf,image` | filter by kind |
+| `type:office` / `type:media` | filter by group |
+| `after:2025-01-01` | modified on or after a date (UTC) |
+| `before:2025-12-31` | modified before a date (UTC) |
+| `folder:Projects` | folder path contains this fragment |
+
+Results are ranked by bm25 and collapsed to one hit per file, showing the best matching snippet.
+`--json` emits `{query, count, elapsed_ms, results}`; each result has `path`, `kind`, `modified`,
+`start` for transcripts, `snippet`, and the raw `score` (lower is better). Search never reads files
+— only the index built by `index`.
 
 ## Why the bundled app matters
 
@@ -103,7 +127,8 @@ src/
   pptx.rs       PPTX text extraction
   probe.rs      single-file inspection command
   index/        scanner, SQLite schema, incremental indexing
-  macos/        Vision, PDFKit, AppKit, AVFoundation, Speech, folder picker
+  search/       query parser, bm25 search, snippets
+  macos/        Vision, PDFKit, AppKit, AVFoundation, Speech, picker, open/reveal
 docs/           decisions and testing notes
 scripts/        bundle, fixtures, sample runner, PATH shim
 fixtures/       synthetic test inputs (generated); private/ is ignored

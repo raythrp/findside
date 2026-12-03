@@ -156,6 +156,11 @@ impl Db {
         Ok(Self { conn })
     }
 
+    /// Read-only access for the search layer. Writes stay in this module.
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn upsert_folder(&self, path: &str) -> Result<i64> {
         self.conn
             .query_row(

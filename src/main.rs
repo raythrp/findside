@@ -4,11 +4,15 @@ mod macos;
 mod pipeline;
 mod pptx;
 mod probe;
+mod search;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 
 #[derive(Parser)]
 #[command(name = "findside", version, about = "Local content search for macOS")]
@@ -45,6 +49,23 @@ enum Command {
     },
     /// Show what the index contains.
     Status,
+    /// Search indexed file contents.
+    Search {
+        /// Words to find. Quote a phrase; prefix a term with - to exclude.
+        query: String,
+        /// Maximum number of files to return.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Open the best result in its default application.
+        #[arg(long, conflicts_with = "reveal")]
+        open: bool,
+        /// Show every result in Finder.
+        #[arg(long, conflicts_with = "open")]
+        reveal: bool,
+    },
 }
 
 fn main() {
@@ -91,9 +112,129 @@ fn run() -> Result<()> {
             print_summary(&summary);
         }
         Command::Status => print_status(&db_path)?,
+        Command::Search {
+            query,
+            limit,
+            json,
+            open,
+            reveal,
+        } => run_search(&db_path, &query, limit, json, open, reveal)?,
     }
 
     Ok(())
+}
+
+#[derive(Serialize)]
+struct JsonOutput<'a> {
+    query: &'a str,
+    count: usize,
+    elapsed_ms: u64,
+    results: Vec<JsonHit<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonHit<'a> {
+    path: String,
+    kind: &'a str,
+    modified: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<f64>,
+    snippet: &'a str,
+    score: f64,
+}
+
+fn run_search(
+    db_path: &Path,
+    query: &str,
+    limit: usize,
+    json: bool,
+    open: bool,
+    reveal: bool,
+) -> Result<()> {
+    if !db_path.exists() {
+        bail!(
+            "no index at {}; run `findside index` first",
+            db_path.display()
+        );
+    }
+
+    let db = index::Db::open(db_path)?;
+    let parsed = search::query::parse(query)?;
+    let started = Instant::now();
+    let hits = search::run(&db, &parsed, limit)?;
+    let elapsed = started.elapsed();
+
+    if json {
+        let output = JsonOutput {
+            query,
+            count: hits.len(),
+            elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+            results: hits
+                .iter()
+                .map(|hit| JsonHit {
+                    path: hit.path.display().to_string(),
+                    kind: hit.kind.key(),
+                    modified: &hit.modified,
+                    start: hit.start,
+                    snippet: &hit.snippet,
+                    score: hit.score,
+                })
+                .collect(),
+        };
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &output)?;
+        writeln!(stdout)?;
+    } else {
+        print_hits(query, &hits, elapsed);
+    }
+
+    if open {
+        let first = hits.first().context("no results to open")?;
+        macos::actions::open(&first.path)?;
+    }
+    if reveal {
+        let paths = hits.iter().map(|hit| hit.path.clone()).collect::<Vec<_>>();
+        macos::actions::reveal(&paths)?;
+    }
+
+    Ok(())
+}
+
+fn print_hits(query: &str, hits: &[search::Hit], elapsed: std::time::Duration) {
+    if hits.is_empty() {
+        println!("no matches for `{query}`");
+        return;
+    }
+
+    let noun = if hits.len() == 1 { "match" } else { "matches" };
+    println!(
+        "{} {noun} for `{query}` in {:.0} ms\n",
+        hits.len(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+
+    for (index, hit) in hits.iter().enumerate() {
+        println!("{}. {}", index + 1, hit.path.display());
+        let mut meta = format!("   {} · {}", hit.kind.key(), hit.modified);
+        if let Some(start) = hit.start {
+            meta.push_str(" · ");
+            meta.push_str(&time_label(start));
+        }
+        println!("{meta}");
+        println!("   {}\n", hit.snippet);
+    }
+}
+
+fn time_label(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 fn print_progress(event: index::Progress) {

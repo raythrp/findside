@@ -138,3 +138,20 @@ mass prune, while a clean walk still converges after real deletions.
 **Cost.** Editors that preserve both size and mtime can hide an edit until `--force`; a content hash
 would catch that at the price of reading every file on every run. A file that is present but
 unreadable is recorded as an error and retried on the next run.
+
+## ADR-12: Small query grammar, bm25, one hit per file
+
+**Decision.** Search accepts bare terms (all required), quoted phrases, alphanumeric prefixes, and
+negated terms. Filters cover `type:`/`kind:`/`ext:`, `after:`, `before:` (UTC dates), and
+`folder:` path fragments. Every user term is quoted before it reaches FTS5, so FTS operators cannot
+be injected. Results are ranked with bm25, collapsed to the best segment per file, and rendered
+with FTS5 snippets.
+
+**Why.** Most searches are a few words, and implicit AND plus phrases covers them without exposing
+FTS5's operator grammar or its syntax errors. Quoting also makes punctuation-heavy searches such as
+URLs safe. Collapsing to one hit per file matches how people think about documents, and bm25 ranks
+the segment that best explains the match rather than the file's longest paragraph.
+
+**Cost.** There is no `OR`, field-scoped search, or fuzzy matching in M2. Filters apply to file
+metadata and folder path only; name search and regex are future work. Raw bm25 scores depend on
+corpus statistics, so they are exposed in `--json` but never shown as a user-facing number.

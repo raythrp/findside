@@ -47,6 +47,20 @@ impl Kind {
             Kind::Video => "video",
         }
     }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "text" => Kind::Text,
+            "pdf" => Kind::Pdf,
+            "word" => Kind::WordProcessing,
+            "sheet" => Kind::Spreadsheet,
+            "slides" => Kind::Presentation,
+            "image" => Kind::Image,
+            "audio" => Kind::Audio,
+            "video" => Kind::Video,
+            _ => return None,
+        })
+    }
 }
 
 pub fn classify(path: &Path) -> Option<Kind> {
@@ -94,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn database_keys_are_distinct() {
+    fn database_keys_are_distinct_and_round_trip() {
         let kinds = [
             Kind::Text,
             Kind::Pdf,
@@ -109,5 +123,9 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), kinds.len());
+
+        for kind in kinds {
+            assert_eq!(Kind::from_key(kind.key()), Some(kind));
+        }
     }
 }
