@@ -24,9 +24,11 @@ use objc2_speech::{
 
 use super::util;
 
-/// Target clip length. Speech recognition is most reliable on clips under a
-/// minute.
-const CHUNK_SECONDS: f64 = 50.0;
+/// Target clip length. On-device Speech can silently return only the last
+/// utterance of a longer URL request: a 2-minute file exported in 50-second
+/// clips stored only one sentence per clip, while 8-second clips captured the
+/// full recording. Keep clips short enough to avoid that truncation.
+const CHUNK_SECONDS: f64 = 8.0;
 const TIMESCALE: i32 = 600;
 
 pub struct Segment {

@@ -74,16 +74,18 @@ would break the native-frameworks constraint for a minority of files.
 
 ## ADR-7: On-device Speech, chunked
 
-**Decision.** Export roughly 50-second M4A chunks with `AVAssetExportSession` and transcribe each
+**Decision.** Export roughly 8-second M4A chunks with `AVAssetExportSession` and transcribe each
 with `SFSpeechURLRecognitionRequest` using `requiresOnDeviceRecognition = true` when supported.
 Chunk offsets are added back to timestamps. If a locale is not available on-device, the file is
 skipped rather than sent to Apple's servers.
 
-**Why.** Apple documents a ~1 minute practical ceiling per recognition task, and on-device
-recognition keeps personal audio local.
+**Why.** On-device recognition keeps personal audio local. Testing a 2-minute cinema-listings MP3
+showed that 50-second URL requests silently returned only the final utterance of each clip; 8
+second clips captured the full recording. The shorter ceiling is empirical, not documented.
 
-**Cost.** More moving parts (export, chunk, cleanup) and approximate timestamps at boundaries.
-Transcribing hours of media is expensive; the pipeline needs a visible queue and a duration cap.
+**Cost.** More moving parts (export, chunk, cleanup), more recognition tasks, and approximate
+timestamps at boundaries. Transcribing hours of media is expensive; the pipeline needs a visible
+queue and a duration cap.
 
 ## ADR-8: One global index, outside the selected folder
 
