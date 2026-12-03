@@ -145,7 +145,8 @@ unreadable is recorded as an error and retried on the next run.
 negated terms. Filters cover `type:`/`kind:`/`ext:`, `after:`, `before:` (UTC dates), and
 `folder:` path fragments. Every user term is quoted before it reaches FTS5, so FTS operators cannot
 be injected. Results are ranked with bm25, collapsed to the best segment per file, and rendered
-with FTS5 snippets.
+with FTS5 snippets. The search window passes `--prefix-last`, which makes the final term a prefix
+while the user is still typing; the CLI keeps exact terms by default.
 
 **Why.** Most searches are a few words, and implicit AND plus phrases covers them without exposing
 FTS5's operator grammar or its syntax errors. Quoting also makes punctuation-heavy searches such as

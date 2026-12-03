@@ -62,9 +62,10 @@ are git-ignored.
 
 `open dist/Findside.app` opens the native app. The sidebar lists indexed folders, the toolbar
 filters by kind, and each result shows filename and content highlights, with filename matches
-ranked first. Double-click a result to open it; ⌘↩ opens the selection and ⇧⌘R reveals it in
-Finder. Indexing runs in the background with progress and cancellation, and the Problems sheet
-mirrors `status --problems`.
+ranked first. The search field treats the last word as a prefix while you type, so `Scream for L`
+already finds `Scream for Lulu`; the CLI exposes the same mode as `--prefix-last`. Double-click a
+result to open it; ⌘↩ opens the selection and ⇧⌘R reveals it in Finder. Indexing runs in the
+background with progress and cancellation, and the Problems sheet mirrors `status --problems`.
 
 The app is the bundle's main executable and starts `Contents/MacOS/findside` as a child process
 for each search or index run. There is no FFI and no second extraction path. Launch arguments that
@@ -127,6 +128,7 @@ findside search "quarterly report"                    # ranked hits with snippet
 findside search "type:pdf after:2025-01-01 invoice"   # filters plus terms
 findside search "name:invoice 2024"                   # filename term plus content term
 findside search "zebra* -draft" --limit 5             # prefix and exclusion
+findside search "Scream for L" --prefix-last          # partial final word
 findside search "invoice" --json                      # machine-readable output
 findside search "invoice" --reveal                    # all hits in Finder
 findside search "invoice" --open                      # best hit in its app

@@ -57,7 +57,7 @@ public struct Engine: Sendable {
 
     public func search(_ query: String, limit: Int) async throws -> SearchResponse {
         let result = try await run(
-            ["search", query, "--limit", String(limit), "--json"]
+            ["search", query, "--limit", String(limit), "--prefix-last", "--json"]
         )
         try ensureSuccess(result)
         guard !result.stdout.isEmpty else {

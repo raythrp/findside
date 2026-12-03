@@ -33,12 +33,34 @@ struct Token {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixMode {
+    None,
+    LastTerm,
+}
+
 pub fn parse(input: &str) -> Result<Query> {
+    parse_with(input, PrefixMode::None)
+}
+
+/// Parse like [`parse`], but treat the final search term as a prefix.
+///
+/// The search window uses this while the user is still typing, so
+/// `Scream for L` already finds `Scream for Lulu`.
+pub fn parse_prefix_last(input: &str) -> Result<Query> {
+    parse_with(input, PrefixMode::LastTerm)
+}
+
+fn parse_with(input: &str, prefix_mode: PrefixMode) -> Result<Query> {
     let mut query = Query::default();
     let mut positive = Vec::new();
     let mut negative = Vec::new();
+    let mut tokens = tokenize(input)?;
+    if prefix_mode == PrefixMode::LastTerm {
+        prefix_last_term(&mut tokens);
+    }
 
-    for token in tokenize(input)? {
+    for token in tokens {
         let text = token.text.trim();
         if text.is_empty() {
             continue;
@@ -196,6 +218,57 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
+/// Add an implicit `*` to the last content term, ignoring trailing filters.
+///
+/// Prefixes must be purely alphanumeric to use FTS5's `term*` syntax. A
+/// phrase, a punctuation-heavy URL, or an already explicit prefix is left
+/// untouched rather than producing a surprising match.
+fn prefix_last_term(tokens: &mut [Token]) {
+    let Some(token) = tokens
+        .iter_mut()
+        .rev()
+        .find(|token| !is_filter(&token.text))
+    else {
+        return;
+    };
+    if token.phrase {
+        return;
+    }
+
+    let text = token.text.trim();
+    if text.is_empty() || text.ends_with('*') {
+        return;
+    }
+
+    let (key, value) = match text.split_once(':') {
+        Some((key, value))
+            if key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("filename") =>
+        {
+            (Some(key), value)
+        }
+        _ => (None, text),
+    };
+    let value = value.trim();
+    if value.is_empty() || !value.chars().all(char::is_alphanumeric) {
+        return;
+    }
+
+    token.text = match key {
+        Some(key) => format!("{key}:{value}*"),
+        None => format!("{value}*"),
+    };
+}
+
+fn is_filter(text: &str) -> bool {
+    let Some((key, _)) = text.split_once(':') else {
+        return false;
+    };
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "type" | "kind" | "ext" | "after" | "before" | "folder"
+    )
+}
+
 fn add_kinds(kinds: &mut Vec<Kind>, value: &str) -> Result<()> {
     for value in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
         let mapped = match value.to_ascii_lowercase().as_str() {
@@ -283,6 +356,40 @@ mod tests {
     fn supports_prefix_and_exclusion() {
         let query = parse("invoic* -draft").unwrap();
         assert_eq!(query.match_expr.as_deref(), Some("(invoic*) NOT \"draft\""));
+    }
+
+    #[test]
+    fn prefix_last_matches_a_partial_final_word() {
+        let query = parse_prefix_last("Scream for L").unwrap();
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some("(\"Scream\" AND \"for\" AND L*)")
+        );
+
+        let query = parse_prefix_last(r#"name:invoic type:pdf"#).unwrap();
+        assert_eq!(query.match_expr.as_deref(), Some("(name : (invoic*))"));
+        assert_eq!(query.kinds, vec![Kind::Pdf]);
+    }
+
+    #[test]
+    fn prefix_last_ignores_phrases_and_punctuation() {
+        let query = parse_prefix_last(r#""quarterly report" draft"#).unwrap();
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some("(\"quarterly report\" AND draft*)")
+        );
+
+        let query = parse_prefix_last(r#"Scream for "Lulu""#).unwrap();
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some("(\"Scream\" AND \"for\" AND \"Lulu\")")
+        );
+
+        let query = parse_prefix_last("https://example.com").unwrap();
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some("(\"https://example.com\")")
+        );
     }
 
     #[test]

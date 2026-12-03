@@ -79,6 +79,9 @@ enum Command {
         /// Show every result in Finder.
         #[arg(long, conflicts_with = "open")]
         reveal: bool,
+        /// Treat the final search term as a prefix (used while typing).
+        #[arg(long)]
+        prefix_last: bool,
     },
 }
 
@@ -161,7 +164,8 @@ fn run() -> Result<()> {
             json,
             open,
             reveal,
-        } => run_search(&db_path, &query, limit, json, open, reveal)?,
+            prefix_last,
+        } => run_search(&db_path, &query, limit, json, open, reveal, prefix_last)?,
     }
 
     Ok(())
@@ -198,6 +202,7 @@ fn run_search(
     json: bool,
     open: bool,
     reveal: bool,
+    prefix_last: bool,
 ) -> Result<()> {
     if !db_path.exists() {
         bail!(
@@ -207,7 +212,11 @@ fn run_search(
     }
 
     let db = index::Db::open(db_path)?;
-    let parsed = search::query::parse(query)?;
+    let parsed = if prefix_last {
+        search::query::parse_prefix_last(query)?
+    } else {
+        search::query::parse(query)?
+    };
     let started = Instant::now();
     let hits = search::run(&db, &parsed, limit)?;
     let elapsed = started.elapsed();

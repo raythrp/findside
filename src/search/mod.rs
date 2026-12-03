@@ -250,6 +250,11 @@ mod tests {
         run(db, &query, 20).unwrap()
     }
 
+    fn search_prefix_last(db: &Db, input: &str) -> Vec<Hit> {
+        let query = query::parse_prefix_last(input).unwrap();
+        run(db, &query, 20).unwrap()
+    }
+
     #[test]
     fn finds_content_and_returns_one_hit_per_file() {
         let (db, invoices, _) = setup();
@@ -407,6 +412,34 @@ mod tests {
         assert_eq!(search(&db, "\"quarterly report\"").len(), 2);
         assert_eq!(search(&db, "quar*").len(), 2);
         assert_eq!(search(&db, "report -draft").len(), 1);
+    }
+
+    #[test]
+    fn prefix_last_finds_a_partial_final_word() {
+        let (db, invoices, _) = setup();
+        add(
+            &db,
+            invoices,
+            "trailer.mp3",
+            Kind::Audio,
+            1,
+            &[segment("Scream for Lulu it's a dog's life")],
+        );
+
+        assert!(
+            search(&db, "Scream for L").is_empty(),
+            "bare terms stay exact without prefix mode"
+        );
+        let hits = search_prefix_last(&db, "Scream for L");
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0]
+                .snippet
+                .as_deref()
+                .is_some_and(|snippet| { render_highlight(snippet).contains("[Lulu]") }),
+            "snippet: {:?}",
+            hits[0].snippet
+        );
     }
 
     #[test]
