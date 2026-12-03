@@ -344,8 +344,11 @@ final class AppModel: ObservableObject {
         pendingFolderRemoval = nil
     }
 
-    func confirmRemoveFolderFromIndex() async {
-        guard let folder = pendingFolderRemoval, let engine else {
+    func confirmRemoveFolderFromIndex(_ selected: FolderInfo? = nil) async {
+        // `confirmationDialog` may clear `isPresented` before invoking the
+        // button. Prefer the `presenting` value; don't rely solely on @Published.
+        let folder = selected ?? pendingFolderRemoval
+        guard let folder, let engine else {
             pendingFolderRemoval = nil
             return
         }

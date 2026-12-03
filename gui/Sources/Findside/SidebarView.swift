@@ -42,7 +42,7 @@ struct SidebarView: View {
             presenting: model.pendingFolderRemoval
         ) { folder in
             Button("Remove from Index", role: .destructive) {
-                Task { await model.confirmRemoveFolderFromIndex() }
+                Task { await model.confirmRemoveFolderFromIndex(folder) }
             }
             Button("Cancel", role: .cancel) {
                 model.cancelRemoveFolderFromIndex()
