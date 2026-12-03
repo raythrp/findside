@@ -21,11 +21,38 @@ struct SidebarView: View {
                     Label(folder.displayName, systemImage: "folder")
                         .tag(folder.path)
                         .help(folder.path)
+                        .contextMenu {
+                            // Only opens a confirmation; nothing is deleted here.
+                            Button("Remove from Index…", role: .destructive) {
+                                model.requestRemoveFolderFromIndex(folder)
+                            }
+                        }
                 }
             }
         }
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 190, ideal: 225, max: 320)
+        .confirmationDialog(
+            "Permanently remove folder from index?",
+            isPresented: Binding(
+                get: { model.pendingFolderRemoval != nil },
+                set: { if !$0 { model.cancelRemoveFolderFromIndex() } }
+            ),
+            titleVisibility: .visible,
+            presenting: model.pendingFolderRemoval
+        ) { folder in
+            Button("Remove from Index", role: .destructive) {
+                Task { await model.confirmRemoveFolderFromIndex() }
+            }
+            Button("Cancel", role: .cancel) {
+                model.cancelRemoveFolderFromIndex()
+            }
+        } message: { folder in
+            Text(
+                "This permanently deletes all indexed files, extracted text, filenames, and problem entries for \(folder.path). "
+                    + "Files on disk are NOT deleted. Index storage is compacted. You can re-add the folder later."
+            )
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             footer
         }

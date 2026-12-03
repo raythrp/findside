@@ -120,6 +120,9 @@ final class AppModel: ObservableObject {
     @Published var indexing: IndexingState?
     @Published var alert: AlertState?
 
+    /// Folder awaiting confirmation for permanent removal. No deletion until confirmed.
+    @Published var pendingFolderRemoval: FolderInfo?
+
     @Published private(set) var hits: [SearchHit] = []
     @Published private(set) var isSearching = false
     @Published private(set) var searchError: String?
@@ -329,6 +332,46 @@ final class AppModel: ObservableObject {
         reindexTask?.cancel()
         reindexTask = nil
         isReindexing = false
+    }
+
+    /// Request removal; does NOT delete. A confirmation popup must call
+    /// `confirmRemoveFolderFromIndex()`.
+    func requestRemoveFolderFromIndex(_ folder: FolderInfo) {
+        pendingFolderRemoval = folder
+    }
+
+    func cancelRemoveFolderFromIndex() {
+        pendingFolderRemoval = nil
+    }
+
+    func confirmRemoveFolderFromIndex() async {
+        guard let folder = pendingFolderRemoval, let engine else {
+            pendingFolderRemoval = nil
+            return
+        }
+        let url = URL(fileURLWithPath: folder.path)
+        let wasFiltered = folderFilter == folder.path
+
+        // Stop background/user work so it can't write while we delete.
+        reindexTask?.cancel()
+        reindexTask = nil
+        isReindexing = false
+        indexTask?.cancel()
+        indexTask = nil
+
+        pendingFolderRemoval = nil
+
+        do {
+            _ = try await engine.removeFolder(url: url)
+            if wasFiltered { folderFilter = nil }
+            await refreshStatus()
+            scheduleSearch(delay: .zero)
+        } catch {
+            alert = AlertState(
+                title: "Could not remove folder",
+                message: error.localizedDescription
+            )
+        }
     }
 
     // MARK: - Indexing

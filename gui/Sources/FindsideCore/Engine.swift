@@ -83,6 +83,20 @@ public struct Engine: Sendable {
         }
     }
 
+    /// Permanently remove a folder from the local index and free storage.
+    public func removeFolder(url: URL) async throws -> RemovedFolderResult {
+        let result = try await run(["remove-folder", "--folder", url.path, "--json"])
+        try ensureSuccess(result)
+        guard !result.stdout.isEmpty else {
+            throw EngineError("The engine returned no removal result.")
+        }
+        do {
+            return try JSONDecoder().decode(RemovedFolderResult.self, from: result.stdout)
+        } catch {
+            throw EngineError("Could not read removal result: \(error.localizedDescription)")
+        }
+    }
+
     public func index(
         folder: URL,
         allowNetwork: Bool,

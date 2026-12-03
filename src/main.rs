@@ -62,6 +62,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Permanently remove a folder and its indexed data, then free storage.
+    RemoveFolder {
+        /// Added folder to remove from the local index (files on disk are untouched).
+        #[arg(long, value_name = "PATH")]
+        folder: PathBuf,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show what the index contains.
     Status {
         /// List skipped and failed files with their reasons.
@@ -171,6 +180,29 @@ fn run() -> Result<()> {
                 println!("index: {}", db_path.display());
                 let summary = index::run(&db, &options, &mut print_progress)?;
                 print_summary(&summary);
+            }
+        }
+        Command::RemoveFolder { folder, json } => {
+            let db = index::Db::open(&db_path)?;
+            let removed = db.remove_folder(&folder)?;
+            if json {
+                emit_json(serde_json::json!({
+                    "event": "folder_removed",
+                    "removed": removed.removed,
+                    "files": removed.files,
+                    "segments": removed.segments,
+                    "folder": folder.display().to_string(),
+                }));
+            } else {
+                println!(
+                    "removed {} · {} files · {} segments",
+                    if removed.removed { "folder" } else { "nothing" },
+                    removed.files,
+                    removed.segments
+                );
+                if !removed.removed {
+                    println!("no indexed folder at {}", folder.display());
+                }
             }
         }
         Command::Status {

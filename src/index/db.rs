@@ -162,6 +162,14 @@ pub struct FolderInfo {
     pub last_indexed_at: Option<i64>,
 }
 
+/// Result of permanently removing a folder from the local index.
+#[derive(Default, Debug)]
+pub struct RemovedFolder {
+    pub removed: bool,
+    pub files: i64,
+    pub segments: i64,
+}
+
 pub struct Problem {
     pub path: std::path::PathBuf,
     pub status: Status,
@@ -370,6 +378,75 @@ impl Db {
         self.conn
             .execute("DELETE FROM files WHERE id = ?1", [file_id])?;
         Ok(())
+    }
+
+    /// Permanently remove a folder and all indexed data for it, then compact
+    /// the database to free storage. Files on disk are not touched.
+    ///
+    /// `segments_fts` is external-content FTS5; `segments_ad` removes rows,
+    /// and a rebuild reconciles. `VACUUM` runs after commit (cannot run inside
+    /// a transaction). Unknown folders are a no-op.
+    pub fn remove_folder(&self, path: &Path) -> Result<RemovedFolder> {
+        let raw = path.to_string_lossy().to_string();
+        let canonical = std::fs::canonicalize(path)
+            .ok()
+            .map(|path| path.to_string_lossy().to_string());
+
+        let tx = self.conn.unchecked_transaction()?;
+        let id = if let Some(canonical) = &canonical {
+            tx.query_row(
+                "SELECT id FROM folders WHERE path = ?1 OR path = ?2",
+                params![raw, canonical],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row("SELECT id FROM folders WHERE path = ?1", [raw], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+        };
+
+        let Some(id) = id else {
+            tx.commit()?;
+            return Ok(RemovedFolder::default());
+        };
+
+        let files: i64 = tx.query_row(
+            "SELECT count(*) FROM files WHERE folder_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let segments: i64 = tx.query_row(
+            "SELECT count(*) FROM segments s
+             JOIN files f ON f.id = s.file_id
+             WHERE f.folder_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+
+        // Explicit order; ON DELETE CASCADE also covers these.
+        tx.execute(
+            "DELETE FROM segments WHERE file_id IN (SELECT id FROM files WHERE folder_id = ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM files WHERE folder_id = ?1", [id])?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        tx.commit()?;
+
+        // Reconcile external-content FTS5 and free freed pages/WAL space.
+        self.conn.execute(
+            "INSERT INTO segments_fts(segments_fts) VALUES('rebuild')",
+            [],
+        )?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+
+        Ok(RemovedFolder {
+            removed: true,
+            files,
+            segments,
+        })
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -772,5 +849,41 @@ mod tests {
         assert_eq!(db.folders().unwrap().len(), 1);
         assert_eq!(db.stats().unwrap().files, 2);
         assert_eq!(db.stats().unwrap().errors, 1);
+    }
+
+    #[test]
+    fn remove_folder_permanently_deletes_data_and_keeps_others() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.upsert_folder("/tmp/findside-a").unwrap();
+        let b = db.upsert_folder("/tmp/findside-b").unwrap();
+        index(&db, a, "a.txt", "apple alpha");
+        index(&db, b, "b.txt", "banana beta");
+        db.record_status(b, "broken.pdf", Kind::Pdf, 10, 1, Status::Error, Some("x"))
+            .unwrap();
+
+        assert_eq!(db.count_matches("apple").unwrap(), 1);
+        assert_eq!(db.stats().unwrap().folders, 2);
+
+        let removed = db.remove_folder(Path::new("/tmp/findside-a")).unwrap();
+        assert!(removed.removed);
+        assert_eq!(removed.files, 1);
+        assert!(removed.segments >= 1);
+
+        assert_eq!(db.count_matches("apple").unwrap(), 0, "FTS row removed");
+        assert_eq!(
+            db.count_matches("banana").unwrap(),
+            1,
+            "other folder intact"
+        );
+        assert!(db.folder_files(a).unwrap().is_empty());
+        assert_eq!(db.stats().unwrap().folders, 1);
+        assert_eq!(db.folders().unwrap()[0].path, "/tmp/findside-b");
+        // Problem rows inside removed folder are gone; others remain.
+        assert_eq!(db.problems(10).unwrap().len(), 1);
+
+        // Unknown folder is a no-op.
+        let none = db.remove_folder(Path::new("/tmp/does-not-exist")).unwrap();
+        assert!(!none.removed);
+        assert_eq!(none.files, 0);
     }
 }

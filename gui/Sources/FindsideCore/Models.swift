@@ -1,5 +1,19 @@
 import Foundation
 
+public struct RemovedFolderResult: Decodable, Sendable {
+    public let removed: Bool
+    public let files: Int
+    public let segments: Int
+    public let folder: String?
+
+    enum CodingKeys: String, CodingKey {
+        case removed
+        case files
+        case segments
+        case folder
+    }
+}
+
 public struct SearchResponse: Decodable, Sendable {
     public let query: String
     public let count: Int
