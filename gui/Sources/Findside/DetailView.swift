@@ -198,6 +198,20 @@ struct DetailView: View {
         }
 
         ToolbarItem {
+            Button {
+                model.reindexAllFoldersInBackground()
+            } label: {
+                Label("Reindex", systemImage: "arrow.clockwise")
+            }
+            .help("Re-index all added folders (incremental; skips unchanged and problem files)")
+            .disabled(
+                !model.canReindex
+                    || model.isReindexing
+                    || model.indexing?.phase.isRunning == true
+            )
+        }
+
+        ToolbarItem {
             Menu {
                 Picker("Kind", selection: $model.kindFilter) {
                     ForEach(KindFilter.allCases) { filter in

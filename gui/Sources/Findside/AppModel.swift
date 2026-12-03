@@ -162,6 +162,11 @@ final class AppModel: ObservableObject {
         status?.exists == true && !folders.isEmpty
     }
 
+    /// Reindex is possible when at least one folder has been added.
+    var canReindex: Bool {
+        !folders.isEmpty
+    }
+
     var selectedHit: SearchHit? {
         guard let selection else { return nil }
         return hits.first { $0.id == selection }
