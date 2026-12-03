@@ -36,6 +36,12 @@ struct FindsideApp: App {
                 .keyboardShortcut(.return, modifiers: [.command, .shift])
                 .disabled(model.selectedHit?.isTimedMedia != true)
 
+                Button("Quick Look") {
+                    model.toggleQuickLook()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+                .disabled(model.selectedHit == nil || model.player != nil)
+
                 Button("Show Selected in Finder") {
                     model.revealSelected()
                 }

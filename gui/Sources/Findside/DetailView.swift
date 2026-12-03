@@ -85,12 +85,23 @@ struct DetailView: View {
                                 if hit.isTimedMedia {
                                     Button(playTitle(for: hit)) { model.play(hit) }
                                 }
+                                Button("Quick Look") {
+                                    model.selection = hit.id
+                                    model.toggleQuickLook()
+                                }
                                 Button("Open in Default App") { model.open(hit) }
                                 Button("Show in Finder") { model.reveal(hit) }
                             }
                             .simultaneousGesture(
                                 TapGesture(count: 2).onEnded {
                                     model.openResult(hit)
+                                }
+                            )
+                            .background(
+                                DeepClickOverlay {
+                                    // Deep click selects? We keep selection separate; preview this hit.
+                                    model.selection = hit.id
+                                    model.toggleQuickLook()
                                 }
                             )
                     }

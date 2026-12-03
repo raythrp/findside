@@ -484,6 +484,22 @@ final class AppModel: ObservableObject {
         indexing = nil
     }
 
+    /// Finder-style Quick Look for selected file. Does not alter selection/open.
+    func toggleQuickLook() {
+        guard player == nil else { return }
+        guard let hit = selectedHit else { return }
+        let url = URL(fileURLWithPath: hit.path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+
+        // Keep hit order; preview selected hit.
+        let urls = hits.compactMap { hit -> URL? in
+            let url = URL(fileURLWithPath: hit.path)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+        let index = urls.firstIndex(of: url) ?? 0
+        QuickLookPresenter.shared.toggle(urls: urls.isEmpty ? [url] : urls, index: index)
+    }
+
     // MARK: - File actions
 
     func open(_ hit: SearchHit) {
