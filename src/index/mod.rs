@@ -15,6 +15,9 @@ use crate::pipeline;
 
 pub use db::{Db, Status};
 
+const ICLOUD_REASON: &str =
+    "iCloud file is not downloaded; download it in Finder to index its contents";
+
 /// `~/Library/Application Support/Findside/index.sqlite`.
 pub fn default_db_path() -> Result<PathBuf> {
     let base = dirs::data_dir().context("could not locate Application Support")?;
@@ -33,6 +36,7 @@ pub struct Summary {
     pub indexed: usize,
     pub unchanged: usize,
     pub skipped: usize,
+    pub placeholders: usize,
     pub errors: usize,
     pub removed: usize,
     pub segments: usize,
@@ -62,8 +66,13 @@ pub enum Progress {
 pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Result<Summary> {
     let started = Instant::now();
 
-    let folder = std::fs::canonicalize(&options.folder)
-        .with_context(|| format!("cannot open folder {}", options.folder.display()))?;
+    let folder = std::fs::canonicalize(&options.folder).map_err(|err| {
+        anyhow::anyhow!(
+            "cannot open folder {}: {}",
+            options.folder.display(),
+            scan::describe_io_error(&err)
+        )
+    })?;
     if !folder.is_dir() {
         bail!("not a folder: {}", folder.display());
     }
@@ -91,6 +100,24 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
         errors: scan.errors.len(),
         ..Summary::default()
     };
+
+    // An evicted iCloud file is a hidden stub. Record it as skipped so it
+    // shows up in `status --problems` instead of vanishing from the index.
+    for placeholder in &scan.placeholders {
+        let relative = placeholder.relative.to_string_lossy().into_owned();
+        seen.insert(relative.clone());
+        db.record_status(
+            folder_id,
+            &relative,
+            placeholder.kind,
+            placeholder.size,
+            placeholder.mtime_ns,
+            Status::Skipped,
+            Some(ICLOUD_REASON),
+        )?;
+        summary.skipped += 1;
+        summary.placeholders += 1;
+    }
 
     // Check Speech once per run instead of once per media file. A denied
     // permission or missing locale then skips media with one clear reason.
@@ -271,5 +298,43 @@ mod tests {
         let third = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(third.removed, 1);
         assert_eq!(db.stats().unwrap().files, 1);
+    }
+
+    #[test]
+    fn run_records_icloud_stubs_as_skipped() {
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("downloaded.txt"), "alpha").unwrap();
+        fs::write(folder.join(".evicted.pdf.icloud"), "stub").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let options = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+        };
+        let mut ignore = |_: Progress| {};
+
+        let summary = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.placeholders, 1);
+
+        let problems = db.problems(10).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].path.ends_with(".evicted.pdf.icloud"));
+        assert!(
+            problems[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("not downloaded")
+        );
+
+        // A clean walk keeps the stub row instead of pruning it as missing.
+        let second = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(second.removed, 0);
+        assert_eq!(db.stats().unwrap().skipped, 1);
     }
 }

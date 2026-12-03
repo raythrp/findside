@@ -11,14 +11,14 @@ path in the extraction pipeline.
 
 `index` walks a folder, extracts every supported file into SQLite, and resumes from the previous
 run. `search` queries the FTS5 index with bm25 ranking and snippets. `status` reports what the index
-contains. Hardening is next.
+contains, including files that were skipped or failed.
 
 | Milestone | Scope | State |
 |---|---|---|
 | M0 — spike | Bundled app, folder picker, Speech auth, OCR, PDF, DOCX/XLSX, MP4 audio | done |
 | M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | done |
 | M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | done |
-| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | next |
+| M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | done |
 
 ## Try it
 
@@ -29,6 +29,7 @@ make fixtures                     # synthetic inputs in fixtures/generated/
 # Index a folder (opens the folder picker when --folder is omitted).
 dist/Findside.app/Contents/MacOS/findside index --folder fixtures/generated
 dist/Findside.app/Contents/MacOS/findside status
+dist/Findside.app/Contents/MacOS/findside status --problems
 
 # Search contents, with optional filters and JSON output.
 dist/Findside.app/Contents/MacOS/findside search zebracorn
@@ -62,6 +63,25 @@ everything.
 Use `--db PATH` on any command to point at a different database, which is how tests and throwaway
 indexes stay away from the real one in Application Support.
 
+### When something cannot be indexed
+
+An indexing run reports four outcomes instead of stopping at the first problem: indexed, unchanged,
+skipped, and error. `status --problems` lists skipped and errored files with the reason, errors
+first:
+
+- A **permission denial** carries a hint to grant access in System Settings → Privacy & Security.
+  The walk continues, and because the run was not clean, missing files are not pruned.
+- An **evicted iCloud file** appears on disk as a hidden `.<name>.icloud` stub. It is recorded as
+  skipped with a “not downloaded” reason instead of vanishing from the index; download it in Finder
+  and re-run `index` to pick up the contents.
+- A **corrupt or unreadable file** is recorded as an error with the framework's message and retried
+  on the next run. One bad PDF, image, or media container never aborts the run.
+- Media is **skipped** with one shared reason when Speech recognition is unavailable, rather than
+  retried once per file.
+
+`fixtures/generated/corrupt.*` exercises these paths; those files are expected to show up as
+errors or skips in `make test-samples`, not as regressions.
+
 `--allow-network` is a testing escape hatch. Indexing defaults to on-device recognition and skips
 media when local recognition is unavailable. On-device Speech also requires Dictation to be enabled
 in System Settings → Keyboard; without it, the framework reports "Siri and Dictation are disabled".
@@ -83,6 +103,7 @@ findside index                      # opens the native folder picker
 findside index --folder ~/Documents # no picker, useful for scripts
 findside index --force              # ignore size/mtime and re-extract
 findside status                     # folders, file counts, index size
+findside status --problems          # skipped and failed files, with reasons
 
 findside search "quarterly report"                    # ranked hits with snippets
 findside search "type:pdf after:2025-01-01 invoice"   # filters plus terms
@@ -110,6 +131,21 @@ Results are ranked by bm25 and collapsed to one hit per file, showing the best m
 `--json` emits `{query, count, elapsed_ms, results}`; each result has `path`, `kind`, `modified`,
 `start` for transcripts, `snippet`, and the raw `score` (lower is better). Search never reads files
 — only the index built by `index`.
+
+## Performance
+
+The scale target is under 10,000 files. On a synthetic tree of 10,000 small text files, using the
+release binary:
+
+| Operation | Time |
+|---|---|
+| First index (10,000 files, ~4.9M chars) | 1.4 s |
+| Re-index with nothing changed | 0.1 s |
+| Search with filters (`quarterly report -draft`) | 0.04 s |
+
+The index was 7.3 MB. Text files are the easy case: OCR, PDF, and Speech dominate real-world runs,
+which is why extraction happens once at index time and re-indexing skips unchanged files. Search
+reads only SQLite and never touches the files themselves.
 
 ## Why the bundled app matters
 

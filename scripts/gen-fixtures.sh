@@ -68,4 +68,12 @@ rm -f "$OUT/sample-long.aiff"
 # MP4 with an H.264 video track and the spoken audio track.
 swift "$ROOT/scripts/gen-video.swift" "$OUT/sample.mp4" "$OUT/sample.m4a"
 
+# Deliberately broken inputs. These are expected to appear as errors or
+# skipped files in the sample report; they exercise the failure paths.
+printf 'this is not a PDF\n' >"$OUT/corrupt.pdf"
+printf 'this is not a DOCX package\n' >"$OUT/corrupt.docx"
+printf 'this is not a PNG image\n' >"$OUT/corrupt.png"
+printf 'this is not an MP4 container\n' >"$OUT/corrupt.mp4"
+printf '\377\376invalid utf-8\n' >"$OUT/corrupt.txt"
+
 ls -lh "$OUT"

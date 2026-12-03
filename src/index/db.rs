@@ -114,6 +114,12 @@ pub struct FolderInfo {
     pub last_indexed_at: Option<i64>,
 }
 
+pub struct Problem {
+    pub path: std::path::PathBuf,
+    pub status: Status,
+    pub reason: Option<String>,
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -324,6 +330,38 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Files that could not be indexed, with errors first.
+    pub fn problems(&self, limit: usize) -> Result<Vec<Problem>> {
+        let mut statement = self.conn.prepare(
+            "SELECT d.path, f.path, f.status, f.skip_reason
+             FROM files f
+             JOIN folders d ON d.id = f.folder_id
+             WHERE f.status <> 'indexed'
+             ORDER BY CASE f.status WHEN 'error' THEN 0 ELSE 1 END,
+                      d.path, f.path
+             LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+
+        let mut problems = Vec::new();
+        for row in rows {
+            let (folder, relative, status, reason) = row?;
+            problems.push(Problem {
+                path: std::path::Path::new(&folder).join(relative),
+                status: Status::from_str(&status),
+                reason,
+            });
+        }
+        Ok(problems)
+    }
+
     #[cfg(test)]
     fn count_matches(&self, query: &str) -> Result<i64> {
         Ok(self.conn.query_row(
@@ -431,6 +469,41 @@ mod tests {
 
         assert_eq!(db.count_matches("searchable").unwrap(), 0);
         assert_eq!(db.stats().unwrap().skipped, 1);
+    }
+
+    #[test]
+    fn problems_list_errors_first_with_reasons() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        index(&db, folder, "good.txt", "fine");
+        db.record_status(
+            folder,
+            "slow.mp4",
+            Kind::Video,
+            10,
+            2,
+            Status::Skipped,
+            Some("speech unavailable"),
+        )
+        .unwrap();
+        db.record_status(
+            folder,
+            "broken.pdf",
+            Kind::Pdf,
+            10,
+            3,
+            Status::Error,
+            Some("could not parse"),
+        )
+        .unwrap();
+
+        let problems = db.problems(10).unwrap();
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0].status, Status::Error);
+        assert!(problems[0].path.ends_with("broken.pdf"));
+        assert_eq!(problems[0].reason.as_deref(), Some("could not parse"));
+        assert_eq!(problems[1].status, Status::Skipped);
+        assert_eq!(db.problems(1).unwrap().len(), 1);
     }
 
     #[test]

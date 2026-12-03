@@ -15,23 +15,40 @@ pub struct Candidate {
     pub mtime_ns: i64,
 }
 
+/// An iCloud file that exists only as a hidden `.<name>.icloud` stub.
+///
+/// The real file is not on disk until it is downloaded, so it is recorded as
+/// skipped instead of being read or silently ignored.
+pub struct Placeholder {
+    pub relative: PathBuf,
+    pub kind: Kind,
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
 pub struct Scan {
     pub files: Vec<Candidate>,
+    pub placeholders: Vec<Placeholder>,
     pub errors: Vec<(PathBuf, String)>,
 }
 
 /// Collect supported files under `root`, skipping hidden entries.
 ///
 /// Hidden files and directories are excluded so metadata like `.git` and
-/// `.DS_Store` do not dominate the index. Symlinks are not followed.
+/// `.DS_Store` do not dominate the index. Symlinks are not followed. iCloud
+/// placeholders are the one exception: they are reported as skipped files so
+/// the user can see why content is missing.
 pub fn collect(root: &Path) -> Scan {
     let mut files = Vec::new();
+    let mut placeholders = Vec::new();
     let mut errors = Vec::new();
 
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry.path()));
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !is_hidden(entry.path()) || is_icloud_placeholder(entry.path())
+        });
 
     for entry in walker {
         let entry = match entry {
@@ -41,7 +58,11 @@ pub fn collect(root: &Path) -> Scan {
                     .path()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| root.to_path_buf());
-                errors.push((path, err.to_string()));
+                let message = err
+                    .io_error()
+                    .map(describe_io_error)
+                    .unwrap_or_else(|| err.to_string());
+                errors.push((path, message));
                 continue;
             }
         };
@@ -51,40 +72,157 @@ pub fn collect(root: &Path) -> Scan {
         }
 
         let path = entry.path();
-        let Some(kind) = extract::classify(path) else {
+        let kind = if is_icloud_placeholder(path) {
+            let Some(kind) = placeholder_kind(path) else {
+                continue;
+            };
+            let (size, mtime_ns) = match file_info(&entry) {
+                Ok(info) => info,
+                Err(err) => {
+                    errors.push((path.to_path_buf(), describe_io_error(&err)));
+                    continue;
+                }
+            };
+            placeholders.push(Placeholder {
+                relative: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+                kind,
+                size,
+                mtime_ns,
+            });
             continue;
+        } else {
+            let Some(kind) = extract::classify(path) else {
+                continue;
+            };
+            kind
         };
 
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
+        let (size, mtime_ns) = match file_info(&entry) {
+            Ok(info) => info,
             Err(err) => {
-                errors.push((path.to_path_buf(), err.to_string()));
+                errors.push((path.to_path_buf(), describe_io_error(&err)));
                 continue;
             }
         };
-
-        let mtime_ns = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
 
         files.push(Candidate {
             absolute: path.to_path_buf(),
             relative: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
             kind,
-            size: metadata.len().min(i64::MAX as u64) as i64,
+            size,
             mtime_ns,
         });
     }
 
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
-    Scan { files, errors }
+    placeholders.sort_by(|a, b| a.relative.cmp(&b.relative));
+    Scan {
+        files,
+        placeholders,
+        errors,
+    }
+}
+
+fn file_info(entry: &walkdir::DirEntry) -> std::io::Result<(i64, i64)> {
+    let metadata = entry.metadata()?;
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Ok((metadata.len().min(i64::MAX as u64) as i64, mtime_ns))
 }
 
 fn is_hidden(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with('.'))
+}
+
+fn is_icloud_placeholder(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".icloud") && name.len() > 8)
+}
+
+/// Map `.<name>.<ext>.icloud` back to the extension of `<name>.<ext>`.
+fn placeholder_kind(path: &Path) -> Option<Kind> {
+    let name = path.file_name()?.to_str()?;
+    let original = name.strip_prefix('.')?.strip_suffix(".icloud")?;
+    if original.is_empty() {
+        return None;
+    }
+    extract::classify(Path::new(original))
+}
+
+/// Add an actionable hint to permission failures. The responsible process may
+/// be Terminal or the app bundle, so the wording covers both.
+pub(super) fn describe_io_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "{err} (grant access in System Settings → Privacy & Security → \
+             Files and Folders, or Full Access for protected folders)"
+        )
+    } else {
+        err.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("findside-scan-test-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hidden_entries_are_skipped_but_icloud_stubs_are_reported() {
+        let temp = TempDir::new();
+        let root = temp.0.join("documents");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "ignored").unwrap();
+        fs::write(root.join("visible.txt"), "hello").unwrap();
+        fs::write(root.join(".hidden.txt"), "ignored").unwrap();
+        fs::write(root.join(".report.pdf.icloud"), "stub").unwrap();
+        fs::write(root.join("notes.xyz"), "unsupported").unwrap();
+
+        let scan = collect(&root);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].relative, Path::new("visible.txt"));
+        assert_eq!(scan.placeholders.len(), 1);
+        assert_eq!(scan.placeholders[0].kind, Kind::Pdf);
+        assert_eq!(
+            scan.placeholders[0].relative,
+            Path::new(".report.pdf.icloud")
+        );
+        assert!(scan.errors.is_empty());
+    }
+
+    #[test]
+    fn permission_errors_explain_where_to_grant_access() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let message = describe_io_error(&err);
+        assert!(message.contains("denied"));
+        assert!(message.contains("System Settings"));
+    }
 }

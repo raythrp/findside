@@ -155,3 +155,22 @@ the segment that best explains the match rather than the file's longest paragrap
 **Cost.** There is no `OR`, field-scoped search, or fuzzy matching in M2. Filters apply to file
 metadata and folder path only; name search and regex are future work. Raw bm25 scores depend on
 corpus statistics, so they are exposed in `--json` but never shown as a user-facing number.
+
+## ADR-13: Failures are recorded, not fatal
+
+**Decision.** Every file ends in one of four states: indexed, unchanged, skipped, or error.
+`status --problems` lists the latter two with their reasons, errors first. Permission failures add a
+hint about System Settings. Evicted iCloud files are detected from their hidden `.icloud` stubs and
+recorded as skipped with a download hint. Media is skipped with one shared reason when Speech is
+unavailable, checked once per run instead of once per file.
+
+**Why.** A personal folder always contains something unreadable: a protected directory, a
+half-downloaded document, a corrupt export. Aborting the run or silently dropping the file both
+hide the problem. Recording a reason makes the gap visible and makes the next run self-healing,
+because skipped and errored files are retried. Checking Speech once avoids thousands of identical
+failures and keeps the run fast when media cannot be transcribed at all.
+
+**Cost.** The index can contain rows with no searchable text, so counts and file totals differ. A
+clean walk is still required before missing files are pruned, which means a directory that stays
+unreadable keeps its old rows until access is restored. iCloud detection relies on the documented
+stub naming convention rather than a framework query.

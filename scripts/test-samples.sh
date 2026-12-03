@@ -93,6 +93,7 @@ run_one() {
 		printf 'Media mode: `--allow-network` (testing escape hatch)\n\n'
 	fi
 	printf 'Inputs are local and are not committed; `Test Samples/` is git-ignored.\n\n'
+	printf '`corrupt.*` fixtures are intentional error cases, not regressions.\n\n'
 } >"$REPORT"
 
 printf '## Generated fixtures\n\n' >>"$REPORT"

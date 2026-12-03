@@ -48,7 +48,14 @@ enum Command {
         allow_network: bool,
     },
     /// Show what the index contains.
-    Status,
+    Status {
+        /// List skipped and failed files with their reasons.
+        #[arg(long)]
+        problems: bool,
+        /// Maximum number of problem rows to show.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
+    },
     /// Search indexed file contents.
     Search {
         /// Words to find. Quote a phrase; prefix a term with - to exclude.
@@ -111,7 +118,7 @@ fn run() -> Result<()> {
             let summary = index::run(&db, &options, &mut print_progress)?;
             print_summary(&summary);
         }
-        Command::Status => print_status(&db_path)?,
+        Command::Status { problems, limit } => print_status(&db_path, problems, limit)?,
         Command::Search {
             query,
             limit,
@@ -273,9 +280,19 @@ fn print_summary(summary: &index::Summary) {
         summary.chars,
         summary.duration.as_secs_f64()
     );
+    if summary.placeholders > 0 {
+        println!(
+            "{} iCloud placeholder(s) skipped; download them in Finder to index their contents",
+            summary.placeholders
+        );
+    }
 }
 
-fn print_status(db_path: &Path) -> Result<()> {
+fn print_status(db_path: &Path, show_problems: bool, limit: usize) -> Result<()> {
+    if show_problems && limit == 0 {
+        bail!("--limit must be at least 1");
+    }
+
     println!("index: {}", db_path.display());
     if !db_path.exists() {
         println!("empty (run `findside index`)");
@@ -307,6 +324,41 @@ fn print_status(db_path: &Path) -> Result<()> {
         );
     }
 
+    if show_problems {
+        print_problems(&db, limit)?;
+    }
+
+    Ok(())
+}
+
+fn print_problems(db: &index::Db, limit: usize) -> Result<()> {
+    let stats = db.stats()?;
+    let total = stats.errors + stats.skipped;
+    if total == 0 {
+        println!("\nno skipped or failed files");
+        return Ok(());
+    }
+
+    let shown = db.problems(limit)?;
+    println!(
+        "\nproblems: {total} ({} errors, {} skipped)",
+        stats.errors, stats.skipped
+    );
+    for problem in &shown {
+        println!(
+            "  {:<7} {}",
+            problem.status.as_str(),
+            problem.path.display()
+        );
+        if let Some(reason) = &problem.reason {
+            println!("          {reason}");
+        }
+    }
+
+    let total = usize::try_from(total).unwrap_or(usize::MAX);
+    if total > shown.len() {
+        println!("  … {} more; use --limit", total - shown.len());
+    }
     Ok(())
 }
 
