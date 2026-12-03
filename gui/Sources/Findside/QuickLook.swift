@@ -29,7 +29,14 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
         panel.dataSource = self
         panel.reloadData()
         panel.currentPreviewItemIndex = min(max(0, index), items.count - 1)
+
+        // Make sure AppKit can present and refresh the shared panel.
+        NSApp?.activate(ignoringOtherApps: true)
+        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
         panel.orderFront(nil)
+        panel.reloadData()
+        panel.updateController()
     }
 
     func hide() {
