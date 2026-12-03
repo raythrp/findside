@@ -127,12 +127,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: StatusResponse?
     @Published private(set) var statusError: String?
     @Published private(set) var isLoadingStatus = false
+    /// Silent background re-index of already-added folders on app reopen.
+    @Published private(set) var isReindexing = false
 
     let engine: Engine?
     let engineError: String?
 
     private var searchTask: Task<Void, Never>?
     private var indexTask: Task<Void, Never>?
+    /// Silent background re-index task; cancelled by user-initiated indexing.
+    private var reindexTask: Task<Void, Never>?
     private var searchGeneration = 0
     private var didStart = false
 
@@ -188,6 +192,7 @@ final class AppModel: ObservableObject {
         guard !didStart else { return }
         didStart = true
         await refreshStatus()
+        reindexAllFoldersInBackground()
     }
 
     // MARK: - Search
@@ -268,6 +273,54 @@ final class AppModel: ObservableObject {
         Task { await refreshStatus() }
     }
 
+    /// Re-index every added folder in the background on app reopen.
+    ///
+    /// Incremental only: no `--force`. Unchanged files (same size + nanosecond
+    /// mtime + extractor version) are not re-extracted; new/changed files are.
+    /// A lightweight reconciliation walk still detects new/deleted files.
+    /// Silent: no Indexing sheet. Skipped while user-initiated indexing runs.
+    func reindexAllFoldersInBackground() {
+        guard let engine else { return }
+        guard indexing?.phase.isRunning != true, indexTask == nil else { return }
+        guard reindexTask == nil else { return }
+
+        // Snapshot after refreshStatus(); don't reindex transient state.
+        let folders = folders.map { URL(fileURLWithPath: $0.path) }
+        guard !folders.isEmpty else { return }
+
+        reindexTask = Task { [weak self] in
+            guard let self else { return }
+            isReindexing = true
+
+            for folder in folders {
+                if Task.isCancelled { break }
+                // Another reindex pass is pointless while user indexing runs.
+                if indexing?.phase.isRunning == true { break }
+
+                do {
+                    // No `force`: only changed/new files are re-extracted.
+                    for try await _ in engine.index(folder: folder, allowNetwork: false) {
+                        if Task.isCancelled { break }
+                    }
+                } catch {
+                    // Background reindex stays silent; surface via status.
+                }
+
+                await refreshStatus()
+                scheduleSearch(delay: .zero)
+            }
+
+            isReindexing = false
+            reindexTask = nil
+        }
+    }
+
+    func cancelBackgroundReindex() {
+        reindexTask?.cancel()
+        reindexTask = nil
+        isReindexing = false
+    }
+
     // MARK: - Indexing
 
     func chooseFolder() {
@@ -287,6 +340,11 @@ final class AppModel: ObservableObject {
             alert = AlertState(title: "Engine unavailable", message: engineError ?? "")
             return
         }
+
+        // User-initiated indexing takes precedence over background reindex.
+        reindexTask?.cancel()
+        reindexTask = nil
+        isReindexing = false
 
         indexTask?.cancel()
         indexing = IndexingState(folder: folder)

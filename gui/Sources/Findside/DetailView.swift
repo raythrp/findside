@@ -233,6 +233,14 @@ struct DetailView: View {
                     .controlSize(.small)
             }
 
+            if model.isReindexing {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Reindexing…")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+
             if model.hasSearchText, model.searchError == nil {
                 Text(
                     "\(model.hits.count.formatted()) "
