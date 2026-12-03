@@ -43,7 +43,7 @@ struct PlayerView: View {
             Divider()
 
             if let player {
-                VideoPlayer(player: player)
+                PlayerNSView(player: player)
                     .frame(minWidth: 560, minHeight: 360)
             } else {
                 ProgressView()
