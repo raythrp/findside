@@ -1,6 +1,6 @@
-.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug fixtures test-samples
+.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug fixtures test-samples gui gui-test
 
-check: fmt clippy test
+check: fmt clippy test gui-test
 
 hooks:
 	git config core.hooksPath scripts/hooks
@@ -13,6 +13,12 @@ clippy:
 
 test:
 	cargo test --all-targets
+
+gui:
+	swift build --package-path gui -c release
+
+gui-test:
+	swift test --package-path gui
 
 build:
 	cargo build --release
@@ -31,6 +37,7 @@ test-samples:
 
 clean:
 	cargo clean
+	swift package --package-path gui clean
 	rm -rf dist
 
 tcc-reset:

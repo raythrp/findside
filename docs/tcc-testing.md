@@ -20,9 +20,15 @@ open -n -W -a "$PWD/dist/Findside.app" \
 
 `--stdout` and `--stderr` matter: a GUI-launched process has no terminal attached.
 
-The `findside` shim (`scripts/findside`) execs the same bundled binary. It is convenient for normal
-use, but `open -a ... --args` is the reliable way to exercise TCC because the process is launched by
-LaunchServices rather than inherited from the terminal.
+The app is the bundle's main executable. It forwards recognised CLI commands to
+`Contents/MacOS/findside` before creating a window, so the command above still exercises the CLI
+path. macOS attributes the child's Speech request to the Findside bundle; the M5 spike confirmed
+that the existing grant covers this helper process. If the helper is ever split into a separately
+registered app or XPC service, re-run the prompt test because the grant would move.
+
+The `findside` shim (`scripts/findside`) execs the bundled CLI directly. It is convenient for
+normal use, but `open -a ... --args` is the reliable way to exercise TCC because the process is
+launched by LaunchServices rather than inherited from the terminal.
 
 ## Reset a grant or denial
 
@@ -55,6 +61,7 @@ uses Apple's servers and must never be the indexing default.
 ## Manual checklist
 
 - [x] First audio file triggers the speech prompt; no prompt at startup.
+- [x] CLI child launched by the GUI inherits the bundle's Speech attribution.
 - [ ] Denying the prompt marks audio/video files `skipped` and text/PDF/image indexing continues.
       (M1: the indexer owns skip reasons.)
 - [x] Granting the prompt starts transcription.

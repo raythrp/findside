@@ -28,12 +28,19 @@ esac
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+# The GUI is the bundle's main executable; the CLI stays alongside it as the
+# engine. Different names avoid a collision on case-insensitive volumes.
+swift build --package-path "$ROOT/gui" -c "$PROFILE"
+cp "$ROOT/gui/.build/$PROFILE/FindsideApp" "$APP/Contents/MacOS/FindsideApp"
 cp "$BIN" "$APP/Contents/MacOS/findside"
 cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 
 # Ad-hoc by default. A stable CODESIGN_IDENTITY keeps TCC grants across rebuilds.
-codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$APP"
+codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/findside"
+codesign --force --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
 echo "bundle: $APP"

@@ -1,0 +1,265 @@
+import FindsideCore
+import SwiftUI
+
+struct DetailView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        content
+            .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+            .searchable(
+                text: $model.query,
+                placement: .toolbar,
+                prompt: "Search filenames and contents"
+            )
+            .toolbar { toolbarContent }
+            .safeAreaInset(edge: .bottom, spacing: 0) { resultBar }
+            .sheet(item: $model.indexing) { _ in
+                IndexingSheet(model: model)
+            }
+            .sheet(isPresented: $model.showingProblems) {
+                ProblemsSheet(model: model)
+            }
+            .alert(item: $model.alert) { alert in
+                Alert(
+                    title: Text(alert.title),
+                    message: Text(alert.message),
+                    dismissButton: .default(Text("OK"))
+                )
+            }
+            .task {
+                await model.start()
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if let error = model.engineError {
+            ContentUnavailableView {
+                Label("Engine unavailable", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error)
+            }
+        } else if model.hasSearchText {
+            searchResults
+        } else {
+            welcome
+        }
+    }
+
+    private var hasFilter: Bool {
+        model.kindFilter != .all || model.folderFilter != nil
+    }
+
+    // MARK: - Search results
+
+    private var searchResults: some View {
+        VStack(spacing: 0) {
+            if hasFilter {
+                filterBar
+                Divider()
+            }
+
+            if let error = model.searchError {
+                ContentUnavailableView {
+                    Label("Search failed", systemImage: "exclamationmark.magnifyingglass")
+                } description: {
+                    Text(error)
+                }
+            } else if model.hits.isEmpty {
+                if model.isSearching {
+                    ProgressView("Searching…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView.search(text: model.query)
+                }
+            } else {
+                List(selection: $model.selection) {
+                    ForEach(model.hits) { hit in
+                        HitRow(hit: hit)
+                            .tag(hit.id)
+                            .contextMenu {
+                                Button("Open") { model.open(hit) }
+                                Button("Show in Finder") { model.reveal(hit) }
+                            }
+                            .simultaneousGesture(
+                                TapGesture(count: 2).onEnded {
+                                    model.open(hit)
+                                }
+                            )
+                    }
+                }
+                .listStyle(.inset)
+                .overlay(alignment: .top) {
+                    if model.isSearching {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .frame(height: 2)
+                    }
+                }
+            }
+        }
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            if model.kindFilter != .all {
+                FilterChip(
+                    title: model.kindFilter.title,
+                    symbol: model.kindFilter.symbol
+                ) {
+                    model.kindFilter = .all
+                }
+            }
+
+            if let folder = model.folderFilter {
+                FilterChip(
+                    title: URL(fileURLWithPath: folder).lastPathComponent,
+                    symbol: "folder"
+                ) {
+                    model.folderFilter = nil
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.bar)
+    }
+
+    // MARK: - Welcome
+
+    @ViewBuilder
+    private var welcome: some View {
+        if model.isLoadingStatus && model.status == nil {
+            ProgressView("Opening index…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !model.hasIndex {
+            ContentUnavailableView {
+                Label("Add a folder to search", systemImage: "folder.badge.plus")
+            } description: {
+                Text(
+                    "Findside reads the folder you choose and builds a local index. "
+                        + "Nothing leaves this Mac."
+                )
+            } actions: {
+                Button("Choose Folder…") {
+                    model.chooseFolder()
+                }
+                .buttonStyle(.borderedProminent)
+
+                if let error = model.statusError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+        } else {
+            ContentUnavailableView {
+                Label("Search your files", systemImage: "magnifyingglass")
+            } description: {
+                VStack(spacing: 5) {
+                    Text("Filenames and contents are searched together.")
+                    if let status = model.status {
+                        Text(
+                            "\(status.files.indexed.formatted()) files across "
+                                + "\(model.folders.count) \(model.folders.count == 1 ? "folder" : "folders")."
+                        )
+                        .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                model.chooseFolder()
+            } label: {
+                Label("Index Folder", systemImage: "folder.badge.plus")
+            }
+            .help("Add a folder to the index (⇧⌘O)")
+        }
+
+        ToolbarItem {
+            Menu {
+                Picker("Kind", selection: $model.kindFilter) {
+                    ForEach(KindFilter.allCases) { filter in
+                        Label(filter.title, systemImage: filter.symbol)
+                            .tag(filter)
+                    }
+                }
+                .pickerStyle(.inline)
+
+                if model.kindFilter != .all || model.folderFilter != nil {
+                    Divider()
+                    Button("Clear Filters") {
+                        model.kindFilter = .all
+                        model.folderFilter = nil
+                    }
+                }
+            } label: {
+                Label(
+                    model.kindFilter == .all ? "Filter" : model.kindFilter.title,
+                    systemImage: "line.3.horizontal.decrease.circle"
+                )
+            }
+            .help("Filter results by kind")
+        }
+    }
+
+    // MARK: - Bottom bar
+
+    private var resultBar: some View {
+        HStack(spacing: 8) {
+            if model.isSearching {
+                ProgressView()
+                    .controlSize(.small)
+            }
+
+            if model.hasSearchText, model.searchError == nil {
+                Text(
+                    "\(model.hits.count.formatted()) "
+                        + (model.hits.count == 1 ? "result" : "results")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if model.elapsedMs > 0 {
+                    Text("· \(model.elapsedMs) ms")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+            } else if let status = model.status {
+                Text(
+                    "\(status.files.indexed.formatted()) of "
+                        + "\(status.files.total.formatted()) files indexed"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if model.selectedHit != nil {
+                Button("Open") { model.openSelected() }
+                    .controlSize(.small)
+                Button("Reveal") { model.revealSelected() }
+                    .controlSize(.small)
+            } else if model.hasSearchText {
+                Text("Double-click a result to open")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+    }
+}

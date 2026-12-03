@@ -1,0 +1,103 @@
+import XCTest
+
+@testable import FindsideCore
+
+final class HighlightTests: XCTestCase {
+    func testSplitsHighlightedParts() {
+        let parts = Highlight.parts("\u{1}invoice\u{2}-2024.pdf")
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[0], .init(text: "invoice", isMatch: true))
+        XCTAssertEqual(parts[1], .init(text: "-2024.pdf", isMatch: false))
+    }
+
+    func testLiteralBracketsAreNotHighlights() {
+        let parts = Highlight.parts("report [draft].pdf")
+        XCTAssertEqual(parts, [.init(text: "report [draft].pdf", isMatch: false)])
+        XCTAssertEqual(Highlight.plain("report [draft].pdf"), "report [draft].pdf")
+    }
+
+    func testUnclosedMarkerIsTreatedAsText() {
+        let parts = Highlight.parts("open\u{1}ended")
+        XCTAssertEqual(parts, [.init(text: "open", isMatch: false), .init(text: "ended", isMatch: true)])
+    }
+}
+
+final class LaunchArgumentsTests: XCTestCase {
+    func testForwardsKnownCommands() {
+        XCTAssertTrue(LaunchArguments.shouldForward(["probe", "/tmp/file.pdf"]))
+        XCTAssertTrue(LaunchArguments.shouldForward(["search", "invoice"]))
+        XCTAssertTrue(LaunchArguments.shouldForward(["--db", "/tmp/index.sqlite", "status"]))
+        XCTAssertTrue(LaunchArguments.shouldForward(["--version"]))
+    }
+
+    func testIgnoresFinderAndFrameworkArguments() {
+        XCTAssertFalse(LaunchArguments.shouldForward([]))
+        XCTAssertFalse(LaunchArguments.shouldForward(["-NSDocumentRevisionsDebugMode", "YES"]))
+        XCTAssertFalse(LaunchArguments.shouldForward(["-psn_0_12345"]))
+    }
+}
+
+final class ModelDecodingTests: XCTestCase {
+    func testDecodesSearchResponse() throws {
+        let json = """
+            {"query":"invoice","count":1,"elapsed_ms":4,"results":[
+              {"path":"/tmp/invoice.pdf","name":"invoice.pdf","kind":"pdf",
+               "modified":"2026-01-02","match":"name","snippet":"paid in \\u00012024\\u0002",
+               "name_highlight":"\\u0001invoice\\u0002.pdf","score":-1.5}
+            ]}
+            """
+        let response = try JSONDecoder().decode(SearchResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.count, 1)
+        XCTAssertEqual(response.elapsedMs, 4)
+        XCTAssertEqual(response.results.first?.matchSource, "name")
+        XCTAssertTrue(response.results.first?.isNameMatch == true)
+        XCTAssertEqual(
+            response.results.first.map { Highlight.plain($0.snippet ?? "") },
+            "paid in 2024"
+        )
+    }
+
+    func testDecodesEmptyStatusWhenIndexIsMissing() throws {
+        let json = #"{"index":"/tmp/index.sqlite","exists":false}"#
+        let status = try JSONDecoder().decode(StatusResponse.self, from: Data(json.utf8))
+        XCTAssertFalse(status.exists)
+        XCTAssertTrue(status.folders.isEmpty)
+        XCTAssertEqual(status.files.total, 0)
+        XCTAssertTrue(status.problems.isEmpty)
+    }
+
+    func testDecodesIndexLifecycleEvents() throws {
+        let decoder = JSONDecoder()
+        let start = try decoder.decode(
+            IndexEvent.self,
+            from: Data(#"{"event":"start","index":"/tmp/i.sqlite","folder":"/tmp/docs"}"#.utf8)
+        )
+        XCTAssertEqual(start.event, "start")
+        XCTAssertEqual(start.folder, "/tmp/docs")
+
+        let file = try decoder.decode(
+            IndexEvent.self,
+            from: Data(#"{"event":"file","done":2,"total":5,"path":"a.pdf","kind":"pdf"}"#.utf8)
+        )
+        XCTAssertEqual(file.done, 2)
+        XCTAssertEqual(file.path, "a.pdf")
+
+        let warning = try decoder.decode(
+            IndexEvent.self,
+            from: Data(#"{"event":"warning","path":"bad.pdf","message":"broken"}"#.utf8)
+        )
+        XCTAssertEqual(warning.message, "broken")
+
+        let done = try decoder.decode(
+            IndexEvent.self,
+            from: Data(
+                #"{"event":"done","indexed":3,"unchanged":1,"skipped":0,"errors":1,"discovered":5,"segments":8,"chars":90,"removed":0,"duration_ms":42}"#
+                    .utf8
+            )
+        )
+        let summary = IndexSummary(event: done)
+        XCTAssertEqual(summary.indexed, 3)
+        XCTAssertEqual(summary.errors, 1)
+        XCTAssertEqual(summary.durationMs, 42)
+    }
+}

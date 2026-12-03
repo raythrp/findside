@@ -356,6 +356,26 @@ mod tests {
     }
 
     #[test]
+    fn folder_filter_supports_spaces() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/Project Files").unwrap();
+        add(
+            &db,
+            folder,
+            "report.txt",
+            Kind::Text,
+            1,
+            &[segment("alpha beta")],
+        );
+
+        assert_eq!(search(&db, r#"report folder:"Project Files""#).len(), 1);
+        assert_eq!(
+            search(&db, r#"report folder:"/tmp/Project Files""#).len(),
+            1
+        );
+    }
+
+    #[test]
     fn phrase_prefix_and_exclusion_work() {
         let (db, invoices, _) = setup();
         add(

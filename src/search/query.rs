@@ -161,11 +161,30 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 text,
             });
         } else {
-            let start = index;
+            // Bare tokens may contain a quoted span so filter values with
+            // spaces stay attached to their key: folder:"Project Files".
+            let mut text = String::new();
             while index < chars.len() && !chars[index].is_whitespace() {
-                index += 1;
+                if chars[index] == '"' {
+                    index += 1;
+                    let mut closed = false;
+                    while index < chars.len() {
+                        if chars[index] == '"' {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                        text.push(chars[index]);
+                        index += 1;
+                    }
+                    if !closed {
+                        bail!("unterminated quote in query");
+                    }
+                } else {
+                    text.push(chars[index]);
+                    index += 1;
+                }
             }
-            let text: String = chars[start..index].iter().collect();
             tokens.push(Token {
                 negated,
                 phrase: false,
@@ -301,6 +320,20 @@ mod tests {
 
         let query = parse("filename:invoic*").unwrap();
         assert_eq!(query.match_expr.as_deref(), Some("(name : (invoic*))"));
+    }
+
+    #[test]
+    fn quoted_filter_values_may_contain_spaces() {
+        let query = parse(r#"folder:"Project Files" name:"quarterly report""#).unwrap();
+        assert_eq!(query.folders, vec!["Project Files"]);
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some(r#"(name : ("quarterly report"))"#)
+        );
+
+        let query = parse(r#"report folder:"Project Files""#).unwrap();
+        assert_eq!(query.folders, vec!["Project Files"]);
+        assert_eq!(query.match_expr.as_deref(), Some(r#"("report")"#));
     }
 
     #[test]

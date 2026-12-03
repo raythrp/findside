@@ -1,0 +1,180 @@
+import Foundation
+
+public struct SearchResponse: Decodable, Sendable {
+    public let query: String
+    public let count: Int
+    public let elapsedMs: Int
+    public let results: [SearchHit]
+
+    enum CodingKeys: String, CodingKey {
+        case query
+        case count
+        case elapsedMs = "elapsed_ms"
+        case results
+    }
+}
+
+public struct SearchHit: Decodable, Identifiable, Sendable {
+    public let path: String
+    public let name: String
+    public let kind: String
+    public let modified: String
+    public let matchSource: String
+    public let start: Double?
+    public let snippet: String?
+    public let nameHighlight: String
+    public let score: Double
+
+    public var id: String { path }
+    public var isNameMatch: Bool { matchSource == "name" }
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case name
+        case kind
+        case modified
+        case matchSource = "match"
+        case start
+        case snippet
+        case nameHighlight = "name_highlight"
+        case score
+    }
+}
+
+public struct StatusResponse: Decodable, Sendable {
+    public let index: String
+    public let exists: Bool
+    public let sizeBytes: Int64?
+    public let folders: [FolderInfo]
+    public let files: FileCounts
+    public let segments: Int
+    public let problems: [Problem]
+
+    enum CodingKeys: String, CodingKey {
+        case index
+        case exists
+        case sizeBytes = "size_bytes"
+        case folders
+        case files
+        case segments
+        case problems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = try container.decode(String.self, forKey: .index)
+        exists = try container.decodeIfPresent(Bool.self, forKey: .exists) ?? false
+        sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        folders = try container.decodeIfPresent([FolderInfo].self, forKey: .folders) ?? []
+        files = try container.decodeIfPresent(FileCounts.self, forKey: .files) ?? FileCounts()
+        segments = try container.decodeIfPresent(Int.self, forKey: .segments) ?? 0
+        problems = try container.decodeIfPresent([Problem].self, forKey: .problems) ?? []
+    }
+}
+
+public struct FolderInfo: Decodable, Sendable, Identifiable {
+    public let path: String
+    public let files: Int
+    public let lastIndexedAt: Int64?
+
+    public var id: String { path }
+    public var displayName: String {
+        URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case files
+        case lastIndexedAt = "last_indexed_at"
+    }
+}
+
+public struct FileCounts: Decodable, Sendable {
+    public let total: Int
+    public let indexed: Int
+    public let skipped: Int
+    public let errors: Int
+
+    public init(total: Int = 0, indexed: Int = 0, skipped: Int = 0, errors: Int = 0) {
+        self.total = total
+        self.indexed = indexed
+        self.skipped = skipped
+        self.errors = errors
+    }
+
+    public var problemCount: Int { skipped + errors }
+}
+
+public struct Problem: Decodable, Sendable, Identifiable {
+    public let path: String
+    public let status: String
+    public let reason: String?
+
+    public var id: String { path }
+}
+
+public struct IndexEvent: Decodable, Sendable {
+    public let event: String
+    public let folder: String?
+    public let index: String?
+    public let done: Int?
+    public let total: Int?
+    public let path: String?
+    public let kind: String?
+    public let message: String?
+    public let indexed: Int?
+    public let unchanged: Int?
+    public let skipped: Int?
+    public let placeholders: Int?
+    public let errors: Int?
+    public let removed: Int?
+    public let discovered: Int?
+    public let segments: Int?
+    public let chars: Int?
+    public let durationMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case event
+        case folder
+        case index
+        case done
+        case total
+        case path
+        case kind
+        case message
+        case indexed
+        case unchanged
+        case skipped
+        case placeholders
+        case errors
+        case removed
+        case discovered
+        case segments
+        case chars
+        case durationMs = "duration_ms"
+    }
+}
+
+public struct IndexSummary: Sendable {
+    public let indexed: Int
+    public let unchanged: Int
+    public let skipped: Int
+    public let errors: Int
+    public let removed: Int
+    public let discovered: Int
+    public let segments: Int
+    public let chars: Int
+    public let durationMs: Int
+
+    public init(event: IndexEvent) {
+        indexed = event.indexed ?? 0
+        unchanged = event.unchanged ?? 0
+        skipped = event.skipped ?? 0
+        errors = event.errors ?? 0
+        removed = event.removed ?? 0
+        discovered = event.discovered ?? 0
+        segments = event.segments ?? 0
+        chars = event.chars ?? 0
+        durationMs = event.durationMs ?? 0
+    }
+}

@@ -30,5 +30,11 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
+      - name: GUI test
+        run: swift test --package-path gui
+
+      - name: GUI build
+        run: swift build --package-path gui -c release
+
       - name: Build
         run: cargo build --release

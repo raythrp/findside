@@ -2,6 +2,9 @@
 /target
 **/*.rs.bk
 
+# Swift Package Manager
+/gui/.build
+
 # Local indexes — the real index lives in Application Support, never here
 *.sqlite
 *.sqlite-wal

@@ -191,3 +191,24 @@ files discoverable by name, which is usually what a user wants when a file canno
 scale. The FTS table is rebuilt during the v1 → v2 migration instead of incrementally altered.
 Search results expose raw highlight markers (`\u0001` and `\u0002`) so the CLI and GUI can render
 them without confusing brackets in filenames for match boundaries.
+
+## ADR-15: The SwiftUI app drives the CLI as a child process
+
+**Decision.** The bundle has two executables: `Contents/MacOS/FindsideApp` is the SwiftUI app and
+`Contents/MacOS/findside` is the existing CLI. The app owns no extraction or SQL logic. It starts
+the CLI for `search` and `status`, and streams `index --json` events from a long-lived child
+process. Launch arguments that name a CLI command are forwarded and their exit status is
+propagated, so `open -a Findside --args probe …` continues to test the CLI path. The GUI composes
+filters as ordinary query terms (`type:pdf`, `folder:"…"`), which keeps one query grammar.
+
+**Why.** Reimplementing extraction in Swift would duplicate every framework call and every failure
+mode. A process boundary is cheap at the 10k-file scale, keeps the engine testable from the
+terminal, and makes a hung extraction killable by terminating one child. The distinct executable
+names avoid a collision on case-insensitive volumes.
+
+**Cost.** Each keystroke starts a process after a debounce, which is acceptable at this scale but
+rules out incremental result streaming from a single search. Index cancellation terminates the
+child, so a partially written SQLite transaction rolls back; already committed files remain.
+The app is unsandboxed and ad-hoc signed. A TCC spike confirmed that the CLI child inherits the
+Findside bundle's Speech attribution; a future sandbox or helper redesign must re-check that,
+because a separately registered helper would get its own grant.

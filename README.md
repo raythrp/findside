@@ -1,8 +1,7 @@
 # findside
 
 Local content search for macOS. You pick a folder, findside indexes what is inside it — text,
-PDFs, Office documents, images, audio, and video — and then searches file *contents*, not just names.
-
+PDFs, Office documents, images, audio, and video — and then searches filenames and file *contents*.
 Everything runs on the machine. Text extraction uses Apple's own frameworks: Vision for OCR,
 Speech for transcription, PDFKit for PDFs, AppKit for legacy Office formats. There is no network
 path in the extraction pipeline.
@@ -19,6 +18,8 @@ contains, including files that were skipped or failed.
 | M1 — index core | Scanner, classifiers, all extractors, SQLite/FTS5, resume and rescan | done |
 | M2 — search | Query parser, bm25 ranking, snippets, filters, `--json`, open/reveal | done |
 | M3 — hardening | Permission denial, corrupt media, evicted iCloud files, fixtures, perf | done |
+| M4 — filenames | Basenames in the same FTS index, `name:`, name-first ranking | done |
+| M5 — app | Native SwiftUI search window driving the CLI engine | done |
 
 ## Try it
 
@@ -26,7 +27,10 @@ contains, including files that were skipped or failed.
 make bundle                       # dist/Findside.app, ad-hoc signed
 make fixtures                     # synthetic inputs in fixtures/generated/
 
-# Index a folder (opens the folder picker when --folder is omitted).
+# Open the search window, then choose a folder with "Index Folder…".
+open dist/Findside.app
+
+# The CLI is bundled alongside the app and works without the GUI.
 dist/Findside.app/Contents/MacOS/findside index --folder fixtures/generated
 dist/Findside.app/Contents/MacOS/findside status
 dist/Findside.app/Contents/MacOS/findside status --problems
@@ -53,6 +57,19 @@ make test-samples
 
 Drop your own documents into `Test Samples/` to exercise real inputs; the folder and its output
 are git-ignored.
+
+## Search window
+
+`open dist/Findside.app` opens the native app. The sidebar lists indexed folders, the toolbar
+filters by kind, and each result shows filename and content highlights, with filename matches
+ranked first. Double-click a result to open it; ⌘↩ opens the selection and ⇧⌘R reveals it in
+Finder. Indexing runs in the background with progress and cancellation, and the Problems sheet
+mirrors `status --problems`.
+
+The app is the bundle's main executable and starts `Contents/MacOS/findside` as a child process
+for each search or index run. There is no FFI and no second extraction path. Launch arguments that
+name a CLI command are forwarded, so `open -a dist/Findside.app --args probe …` still exercises the
+CLI and its TCC attribution. Set `FINDSIDE_DB` to point the app at a throwaway index.
 
 The index is incremental: a file whose size and modification time are unchanged is not re-read.
 Hidden files and directories are ignored, as are extensions the extractors do not support. Files
@@ -92,8 +109,9 @@ Requires macOS 15+, Xcode command line tools, and a current stable Rust toolchai
 
 ```sh
 make hooks   # one-time: install the pre-push guard for main
-make check   # fmt + clippy + tests
-make build   # release binary
+make check   # fmt + clippy + Rust tests + Swift tests
+make build   # release CLI binary
+make gui     # release SwiftUI app, without bundling
 ```
 
 ## Usage
@@ -131,6 +149,7 @@ findside status --json --problems   # machine-readable stats and problems
 | `after:2025-01-01` | modified on or after a date (UTC) |
 | `before:2025-12-31` | modified before a date (UTC) |
 | `folder:Projects` | folder path contains this fragment |
+| `folder:"Project Files"` | quoted filter value for paths with spaces |
 
 Filenames and contents share one FTS index, so a query can match one term in a filename and another
 in the document. Filename matches rank above content-only matches. Multi-term queries are AND:
@@ -163,7 +182,9 @@ reads only SQLite and never touches the files themselves.
 
 Speech recognition permission is granted per bundle identity. Running `target/debug/findside`
 directly has no `Info.plist`, so the permission request has nothing to attach to. All permission
-testing happens through the bundled app; see [docs/tcc-testing.md](docs/tcc-testing.md).
+testing happens through the bundled app; see [docs/tcc-testing.md](docs/tcc-testing.md). The GUI
+spawns the CLI as a child process, and macOS attributes the Speech request to the Findside bundle,
+so the same grant covers probes and indexing started from the search window.
 
 ## Layout
 
@@ -177,6 +198,10 @@ src/
   index/        scanner, SQLite schema, incremental indexing
   search/       query parser, bm25 search, snippets
   macos/        Vision, PDFKit, AppKit, AVFoundation, Speech, picker, open/reveal
+gui/
+  Sources/Findside/      SwiftUI app, sidebar, results, indexing sheets
+  Sources/FindsideCore/  process client, JSON models, highlight parsing
+  Tests/                 highlight, launch, and decoding tests
 docs/           decisions and testing notes
 scripts/        bundle, fixtures, sample runner, PATH shim
 fixtures/       synthetic test inputs (generated); private/ is ignored
