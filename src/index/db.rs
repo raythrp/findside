@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::extract::Kind;
 use crate::pipeline::Segment;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS files (
     id          INTEGER PRIMARY KEY,
     folder_id   INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
     path        TEXT NOT NULL,
+    name        TEXT NOT NULL,
     kind        TEXT NOT NULL,
     size        INTEGER NOT NULL,
     mtime_ns    INTEGER NOT NULL,
@@ -41,12 +42,14 @@ CREATE TABLE IF NOT EXISTS segments (
     file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     seq     INTEGER NOT NULL,
     start   REAL,
+    name    TEXT NOT NULL,
     text    TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS segments_file ON segments(file_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+    name,
     text,
     content='segments',
     content_rowid='id',
@@ -54,16 +57,43 @@ CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS segments_ai AFTER INSERT ON segments BEGIN
-    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS segments_ad AFTER DELETE ON segments BEGIN
-    INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO segments_fts(segments_fts, rowid, name, text)
+    VALUES ('delete', old.id, old.name, old.text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS segments_au AFTER UPDATE ON segments BEGIN
-    INSERT INTO segments_fts(segments_fts, rowid, text) VALUES ('delete', old.id, old.text);
-    INSERT INTO segments_fts(rowid, text) VALUES (new.id, new.text);
+    INSERT INTO segments_fts(segments_fts, rowid, name, text)
+    VALUES ('delete', old.id, old.name, old.text);
+    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
+END;
+"#;
+
+const FTS_SCHEMA: &str = r#"
+CREATE VIRTUAL TABLE segments_fts USING fts5(
+    name,
+    text,
+    content='segments',
+    content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER segments_ai AFTER INSERT ON segments BEGIN
+    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
+END;
+
+CREATE TRIGGER segments_ad AFTER DELETE ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, name, text)
+    VALUES ('delete', old.id, old.name, old.text);
+END;
+
+CREATE TRIGGER segments_au AFTER UPDATE ON segments BEGIN
+    INSERT INTO segments_fts(segments_fts, rowid, name, text)
+    VALUES ('delete', old.id, old.name, old.text);
+    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
 END;
 "#;
 
@@ -154,9 +184,13 @@ impl Db {
                  update findside"
             );
         }
-        if version < SCHEMA_VERSION {
-            conn.execute_batch(SCHEMA)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        match version {
+            0 => {
+                conn.execute_batch(SCHEMA)?;
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            1 => migrate_v1_to_v2(&conn)?,
+            _ => {}
         }
 
         Ok(Self { conn })
@@ -230,6 +264,12 @@ impl Db {
             &tx, folder_id, path, kind, size, mtime_ns, status, reason, None,
         )?;
         tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
+        // Keep the filename searchable even when the file produced no text.
+        tx.execute(
+            "INSERT INTO segments (file_id, seq, start, name, text)
+             VALUES (?1, -1, NULL, ?2, '')",
+            params![id, file_name(path)],
+        )?;
         tx.commit()?;
         Ok(id)
     }
@@ -260,11 +300,13 @@ impl Db {
         )?;
         tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
         {
+            let name = file_name(path);
             let mut insert = tx.prepare(
-                "INSERT INTO segments (file_id, seq, start, text) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO segments (file_id, seq, start, name, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
             for (seq, segment) in segments.iter().enumerate() {
-                insert.execute(params![id, seq as i64, segment.start, segment.text])?;
+                insert.execute(params![id, seq as i64, segment.start, name, segment.text])?;
             }
         }
         tx.commit()?;
@@ -296,7 +338,7 @@ impl Db {
                      (SELECT count(*) FROM files WHERE status = 'indexed'),
                      (SELECT count(*) FROM files WHERE status = 'skipped'),
                      (SELECT count(*) FROM files WHERE status = 'error'),
-                     (SELECT count(*) FROM segments)",
+                     (SELECT count(*) FROM segments WHERE seq >= 0)",
                 [],
                 |row| {
                     Ok(Stats {
@@ -372,6 +414,72 @@ impl Db {
     }
 }
 
+/// Upgrade a v1 index in place. The FTS table is rebuilt from stored segments;
+/// no file is read or re-extracted.
+fn migrate_v1_to_v2(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+
+    // The old triggers reference a one-column FTS table, so remove them before
+    // touching the segments table.
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS segments_ai;
+         DROP TRIGGER IF EXISTS segments_ad;
+         DROP TRIGGER IF EXISTS segments_au;
+         ALTER TABLE files ADD COLUMN name TEXT NOT NULL DEFAULT '';
+         ALTER TABLE segments ADD COLUMN name TEXT NOT NULL DEFAULT '';",
+    )?;
+
+    let paths = {
+        let mut statement = tx.prepare("SELECT id, path FROM files")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    {
+        let mut update = tx.prepare("UPDATE files SET name = ?1 WHERE id = ?2")?;
+        for (id, path) in &paths {
+            update.execute(params![file_name(path), id])?;
+        }
+    }
+
+    tx.execute(
+        "UPDATE segments
+         SET name = COALESCE(
+             (SELECT name FROM files WHERE files.id = segments.file_id), ''
+         )",
+        [],
+    )?;
+
+    // Names of skipped and failed files stay searchable, even though they have
+    // no content rows.
+    tx.execute(
+        "INSERT INTO segments (file_id, seq, start, name, text)
+         SELECT f.id, -1, NULL, f.name, ''
+         FROM files f
+         WHERE NOT EXISTS (SELECT 1 FROM segments s WHERE s.file_id = f.id)",
+        [],
+    )?;
+
+    tx.execute_batch("DROP TABLE IF EXISTS segments_fts;")?;
+    tx.execute_batch(FTS_SCHEMA)?;
+    tx.execute(
+        "INSERT INTO segments_fts(segments_fts) VALUES('rebuild')",
+        [],
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_file(
     conn: &Connection,
@@ -386,9 +494,10 @@ fn upsert_file(
 ) -> Result<i64> {
     conn.query_row(
         "INSERT INTO files
-             (folder_id, path, kind, size, mtime_ns, status, skip_reason, indexed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             (folder_id, path, name, kind, size, mtime_ns, status, skip_reason, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(folder_id, path) DO UPDATE SET
+             name = excluded.name,
              kind = excluded.kind,
              size = excluded.size,
              mtime_ns = excluded.mtime_ns,
@@ -399,6 +508,7 @@ fn upsert_file(
         params![
             folder_id,
             path,
+            file_name(path),
             kind.key(),
             size,
             mtime_ns,
@@ -425,6 +535,74 @@ mod tests {
     fn index(db: &Db, folder: i64, path: &str, text: &str) -> i64 {
         db.record_indexed(folder, path, Kind::Text, 10, 1, &[segment(text)])
             .unwrap()
+    }
+
+    #[test]
+    fn migrates_v1_index_and_keeps_names_searchable() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "findside-migrate-{}-{nanos}.sqlite",
+            std::process::id()
+        ));
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE folders (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT NOT NULL UNIQUE,
+                     added_at INTEGER NOT NULL,
+                     last_indexed_at INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     folder_id INTEGER NOT NULL REFERENCES folders(id),
+                     path TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     skip_reason TEXT,
+                     indexed_at INTEGER,
+                     UNIQUE(folder_id, path)
+                 );
+                 CREATE TABLE segments (
+                     id INTEGER PRIMARY KEY,
+                     file_id INTEGER NOT NULL REFERENCES files(id),
+                     seq INTEGER NOT NULL,
+                     start REAL,
+                     text TEXT NOT NULL
+                 );
+                 INSERT INTO folders (id, path, added_at) VALUES (1, '/tmp/old', 0);
+                 INSERT INTO files
+                     (id, folder_id, path, kind, size, mtime_ns, status)
+                 VALUES
+                     (1, 1, 'report.pdf', 'pdf', 10, 1, 'indexed'),
+                     (2, 1, 'evicted.pdf', 'pdf', 10, 2, 'skipped');
+                 INSERT INTO segments (file_id, seq, start, text)
+                 VALUES (1, 0, NULL, 'migrated content');",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(db.count_matches("migrated").unwrap(), 1);
+        assert_eq!(db.count_matches("evicted").unwrap(), 1);
+        assert_eq!(db.stats().unwrap().segments, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]

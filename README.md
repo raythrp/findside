@@ -107,10 +107,14 @@ findside status --problems          # skipped and failed files, with reasons
 
 findside search "quarterly report"                    # ranked hits with snippets
 findside search "type:pdf after:2025-01-01 invoice"   # filters plus terms
+findside search "name:invoice 2024"                   # filename term plus content term
 findside search "zebra* -draft" --limit 5             # prefix and exclusion
 findside search "invoice" --json                      # machine-readable output
 findside search "invoice" --reveal                    # all hits in Finder
 findside search "invoice" --open                      # best hit in its app
+
+findside index --json               # newline-delimited progress events
+findside status --json --problems   # machine-readable stats and problems
 ```
 
 ### Search syntax
@@ -121,16 +125,24 @@ findside search "invoice" --open                      # best hit in its app
 | `"quarterly report"` | exact phrase |
 | `invoic*` | prefix match (alphanumeric terms only) |
 | `-draft` | exclude a term |
+| `name:report` | require the term in the filename |
 | `type:pdf` / `type:pdf,image` | filter by kind |
 | `type:office` / `type:media` | filter by group |
 | `after:2025-01-01` | modified on or after a date (UTC) |
 | `before:2025-12-31` | modified before a date (UTC) |
 | `folder:Projects` | folder path contains this fragment |
 
+Filenames and contents share one FTS index, so a query can match one term in a filename and another
+in the document. Filename matches rank above content-only matches. Multi-term queries are AND:
+`invoice 2024` finds a file named `invoice.pdf` whose contents mention 2024. Use `name:` when a term
+must be in the filename.
+
 Results are ranked by bm25 and collapsed to one hit per file, showing the best matching snippet.
-`--json` emits `{query, count, elapsed_ms, results}`; each result has `path`, `kind`, `modified`,
-`start` for transcripts, `snippet`, and the raw `score` (lower is better). Search never reads files
-— only the index built by `index`.
+`--json` emits `{query, count, elapsed_ms, results}`; each result has `path`, `name`, `kind`,
+`modified`, `match` (`name` or `content`), `start` for transcripts, an optional `snippet`,
+`name_highlight`, and the raw `score` (lower is better). Highlighted text is wrapped in `\u0001`
+and `\u0002` control characters so filenames containing brackets are not corrupted. Search never
+reads files — only the index built by `index`.
 
 ## Performance
 

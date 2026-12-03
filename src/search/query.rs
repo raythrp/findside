@@ -6,6 +6,7 @@
 //! - `"quoted text"` is a phrase
 //! - `word*` is a prefix match when the word is alphanumeric
 //! - `-word` excludes a term
+//! - `name:word` requires the term to appear in the filename
 //! - `type:pdf`, `type:pdf,image`, `after:2025-01-01`, `before:2025-12-31`,
 //!   and `folder:Projects` narrow the file set
 //!
@@ -76,6 +77,16 @@ pub fn parse(input: &str) -> Result<Query> {
                         bail!("folder: needs a path fragment");
                     }
                     query.folders.push(value.to_string());
+                    continue;
+                }
+                "name" | "filename" => {
+                    if token.negated {
+                        bail!("filters cannot be negated: {text}");
+                    }
+                    let Some(term) = fts_term(value, false) else {
+                        bail!("name: needs a search term");
+                    };
+                    positive.push(format!("name : ({term})"));
                     continue;
                 }
                 _ => {}
@@ -278,6 +289,23 @@ mod tests {
             query.kinds,
             vec![Kind::WordProcessing, Kind::Spreadsheet, Kind::Presentation]
         );
+    }
+
+    #[test]
+    fn name_scope_restricts_a_term_to_the_filename() {
+        let query = parse("name:invoice report").unwrap();
+        assert_eq!(
+            query.match_expr.as_deref(),
+            Some("(name : (\"invoice\") AND \"report\")")
+        );
+
+        let query = parse("filename:invoic*").unwrap();
+        assert_eq!(query.match_expr.as_deref(), Some("(name : (invoic*))"));
+    }
+
+    #[test]
+    fn name_scope_needs_a_term() {
+        assert!(parse("name:").is_err());
     }
 
     #[test]

@@ -174,3 +174,20 @@ failures and keeps the run fast when media cannot be transcribed at all.
 clean walk is still required before missing files are pruned, which means a directory that stays
 unreadable keeps its old rows until access is restored. iCloud detection relies on the documented
 stub naming convention rather than a framework query.
+
+## ADR-14: Filenames live in the content FTS index
+
+**Decision.** `segments_fts` indexes two columns, `name` and `text`. Every content segment carries
+the file's basename, and skipped or failed files get one synthetic name-only segment. Bare query
+terms match either column, so all terms may be spread across a filename and its content. Name
+matches are ordered ahead of content-only matches. `name:term` scopes a term to the filename.
+
+**Why.** A separate filename index would be simpler, but `invoice 2024` would fail to match a file
+named `invoice.pdf` whose text mentions 2024. Keeping both fields in one FTS row preserves normal
+AND semantics and lets bm25 weight the filename column. Name-only rows keep broken and skipped
+files discoverable by name, which is usually what a user wants when a file cannot be parsed.
+
+**Cost.** The basename is repeated once per content segment, which is negligible at the 10k-file
+scale. The FTS table is rebuilt during the v1 → v2 migration instead of incrementally altered.
+Search results expose raw highlight markers (`\u0001` and `\u0002`) so the CLI and GUI can render
+them without confusing brackets in filenames for match boundaries.

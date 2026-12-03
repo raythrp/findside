@@ -46,6 +46,9 @@ enum Command {
         /// Allow Apple's servers for Speech (testing only).
         #[arg(long)]
         allow_network: bool,
+        /// Emit newline-delimited progress events.
+        #[arg(long)]
+        json: bool,
     },
     /// Show what the index contains.
     Status {
@@ -55,10 +58,14 @@ enum Command {
         /// Maximum number of problem rows to show.
         #[arg(long, default_value_t = 20, value_name = "N")]
         limit: usize,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Search indexed file contents.
     Search {
         /// Words to find. Quote a phrase; prefix a term with - to exclude.
+        #[arg(allow_hyphen_values = true)]
         query: String,
         /// Maximum number of files to return.
         #[arg(long, default_value_t = 20, value_name = "N")]
@@ -103,22 +110,51 @@ fn run() -> Result<()> {
             folder,
             force,
             allow_network,
+            json,
         } => {
             let folder = match folder {
                 Some(folder) => folder,
                 None => macos::picker::choose_folder()?.context("no folder selected")?,
             };
             let db = index::Db::open(&db_path)?;
-            println!("index: {}", db_path.display());
             let options = index::Options {
                 folder,
                 allow_network,
                 force,
             };
-            let summary = index::run(&db, &options, &mut print_progress)?;
-            print_summary(&summary);
+
+            if json {
+                emit_json(serde_json::json!({
+                    "event": "start",
+                    "index": db_path.display().to_string(),
+                    "folder": options.folder.display().to_string(),
+                }));
+                let mut progress = print_progress_json;
+                let summary = index::run(&db, &options, &mut progress)?;
+                emit_json(serde_json::json!({
+                    "event": "done",
+                    "indexed": summary.indexed,
+                    "unchanged": summary.unchanged,
+                    "skipped": summary.skipped,
+                    "placeholders": summary.placeholders,
+                    "errors": summary.errors,
+                    "removed": summary.removed,
+                    "discovered": summary.discovered,
+                    "segments": summary.segments,
+                    "chars": summary.chars,
+                    "duration_ms": summary.duration.as_millis().min(u64::MAX as u128) as u64,
+                }));
+            } else {
+                println!("index: {}", db_path.display());
+                let summary = index::run(&db, &options, &mut print_progress)?;
+                print_summary(&summary);
+            }
         }
-        Command::Status { problems, limit } => print_status(&db_path, problems, limit)?,
+        Command::Status {
+            problems,
+            limit,
+            json,
+        } => print_status(&db_path, problems, limit, json)?,
         Command::Search {
             query,
             limit,
@@ -142,11 +178,16 @@ struct JsonOutput<'a> {
 #[derive(Serialize)]
 struct JsonHit<'a> {
     path: String,
+    name: &'a str,
     kind: &'a str,
     modified: &'a str,
+    #[serde(rename = "match")]
+    matched: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<f64>,
-    snippet: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet: Option<&'a str>,
+    name_highlight: &'a str,
     score: f64,
 }
 
@@ -180,10 +221,13 @@ fn run_search(
                 .iter()
                 .map(|hit| JsonHit {
                     path: hit.path.display().to_string(),
+                    name: &hit.name,
                     kind: hit.kind.key(),
                     modified: &hit.modified,
+                    matched: hit.matched.as_str(),
                     start: hit.start,
-                    snippet: &hit.snippet,
+                    snippet: hit.snippet.as_deref(),
+                    name_highlight: &hit.name_highlight,
                     score: hit.score,
                 })
                 .collect(),
@@ -227,8 +271,17 @@ fn print_hits(query: &str, hits: &[search::Hit], elapsed: std::time::Duration) {
             meta.push_str(" · ");
             meta.push_str(&time_label(start));
         }
+        if hit.matched == search::MatchSource::Name {
+            meta.push_str(" · name match");
+        }
         println!("{meta}");
-        println!("   {}\n", hit.snippet);
+        if hit.matched == search::MatchSource::Name {
+            println!("   name: {}", search::render_highlight(&hit.name_highlight));
+        }
+        match &hit.snippet {
+            Some(snippet) => println!("   {}\n", search::render_highlight(snippet)),
+            None => println!(),
+        }
     }
 }
 
@@ -242,6 +295,40 @@ fn time_label(seconds: f64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+fn emit_json(value: serde_json::Value) {
+    let mut stdout = std::io::stdout().lock();
+    if serde_json::to_writer(&mut stdout, &value).is_ok() {
+        let _ = writeln!(stdout);
+    }
+}
+
+fn print_progress_json(event: index::Progress) {
+    let value = match event {
+        index::Progress::Discovered { total } => {
+            serde_json::json!({ "event": "discovered", "total": total })
+        }
+        index::Progress::File {
+            done,
+            total,
+            path,
+            kind,
+        } => serde_json::json!({
+            "event": "file",
+            "done": done,
+            "total": total,
+            "path": path,
+            "kind": kind.key(),
+        }),
+        index::Progress::Error { path, message } => {
+            serde_json::json!({ "event": "warning", "path": path, "message": message })
+        }
+        index::Progress::Removed { path } => {
+            serde_json::json!({ "event": "removed", "path": path })
+        }
+    };
+    emit_json(value);
 }
 
 fn print_progress(event: index::Progress) {
@@ -288,22 +375,72 @@ fn print_summary(summary: &index::Summary) {
     }
 }
 
-fn print_status(db_path: &Path, show_problems: bool, limit: usize) -> Result<()> {
+fn print_status(db_path: &Path, show_problems: bool, limit: usize, json: bool) -> Result<()> {
     if show_problems && limit == 0 {
         bail!("--limit must be at least 1");
     }
 
-    println!("index: {}", db_path.display());
     if !db_path.exists() {
-        println!("empty (run `findside index`)");
+        if json {
+            emit_json(serde_json::json!({
+                "index": db_path.display().to_string(),
+                "exists": false,
+            }));
+        } else {
+            println!("index: {}", db_path.display());
+            println!("empty (run `findside index`)");
+        }
         return Ok(());
     }
 
     let db = index::Db::open(db_path)?;
     let stats = db.stats()?;
+    let folders = db.folders()?;
+    let size = std::fs::metadata(db_path)
+        .ok()
+        .map(|metadata| metadata.len());
 
-    if let Ok(metadata) = std::fs::metadata(db_path) {
-        println!("size: {}", human_bytes(metadata.len()));
+    if json {
+        let problems = if show_problems {
+            Some(
+                db.problems(limit)?
+                    .iter()
+                    .map(|problem| {
+                        serde_json::json!({
+                            "path": problem.path.display().to_string(),
+                            "status": problem.status.as_str(),
+                            "reason": problem.reason.as_deref(),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        emit_json(serde_json::json!({
+            "index": db_path.display().to_string(),
+            "exists": true,
+            "size_bytes": size,
+            "folders": folders.iter().map(|folder| serde_json::json!({
+                "path": folder.path.as_str(),
+                "files": folder.files,
+                "last_indexed_at": folder.last_indexed_at,
+            })).collect::<Vec<_>>(),
+            "files": {
+                "total": stats.files,
+                "indexed": stats.indexed,
+                "skipped": stats.skipped,
+                "errors": stats.errors,
+            },
+            "segments": stats.segments,
+            "problems": problems,
+        }));
+        return Ok(());
+    }
+
+    println!("index: {}", db_path.display());
+    if let Some(size) = size {
+        println!("size: {}", human_bytes(size));
     }
     println!("folders: {}", stats.folders);
     println!(
@@ -312,7 +449,7 @@ fn print_status(db_path: &Path, show_problems: bool, limit: usize) -> Result<()>
     );
     println!("segments: {}", stats.segments);
 
-    for folder in db.folders()? {
+    for folder in folders {
         let last = if folder.last_indexed_at.is_some() {
             "indexed"
         } else {

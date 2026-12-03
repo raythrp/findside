@@ -18,13 +18,37 @@ pub use query::Query;
 
 const SNIPPET_TOKENS: i64 = 16;
 
+/// Control characters keep FTS highlight markers from colliding with text
+/// that already contains brackets. The CLI renders them as brackets; the GUI
+/// turns them into attributed ranges.
+pub const HIGHLIGHT_OPEN: char = '\u{1}';
+pub const HIGHLIGHT_CLOSE: char = '\u{2}';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSource {
+    Name,
+    Content,
+}
+
+impl MatchSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchSource::Name => "name",
+            MatchSource::Content => "content",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Hit {
     pub path: PathBuf,
+    pub name: String,
     pub kind: Kind,
     pub modified: String,
     pub start: Option<f64>,
-    pub snippet: String,
+    pub snippet: Option<String>,
+    pub name_highlight: String,
+    pub matched: MatchSource,
     pub score: f64,
 }
 
@@ -38,7 +62,7 @@ pub fn run(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
         .context("query has no search terms")?;
 
     let mut params = vec![Value::Text(match_expr.to_string())];
-    let mut filters = vec!["f.status = 'indexed'".to_string()];
+    let mut filters = vec!["(f.status = 'indexed' OR s.seq = -1)".to_string()];
 
     if !query.kinds.is_empty() {
         let mut placeholders = Vec::with_capacity(query.kinds.len());
@@ -86,8 +110,10 @@ pub fn run(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
 WITH hits AS (
     SELECT s.file_id,
            s.start,
-           snippet(segments_fts, 0, '[', ']', '…', {SNIPPET_TOKENS}) AS snippet,
-           bm25(segments_fts) AS score
+           snippet(segments_fts, 1, char(1), char(2), '…', {SNIPPET_TOKENS}) AS snippet,
+           highlight(segments_fts, 0, char(1), char(2)) AS name_highlight,
+           bm25(segments_fts, 12.0, 1.0) AS score,
+           instr(highlight(segments_fts, 0, char(1), char(2)), char(1)) > 0 AS name_match
     FROM segments_fts
     JOIN segments s ON s.id = segments_fts.rowid
     JOIN files f ON f.id = s.file_id
@@ -96,22 +122,28 @@ WITH hits AS (
       AND {filters}
 ),
 best AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY file_id ORDER BY score) AS position
+    SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY file_id
+        ORDER BY name_match DESC, score
+    ) AS position
     FROM hits
 )
 SELECT b.file_id,
        b.start,
        b.snippet,
+       b.name_highlight,
+       b.name_match,
        b.score,
        f.path,
        d.path,
        f.kind,
-       COALESCE(date(f.mtime_ns / 1000000000, 'unixepoch'), '')
+       COALESCE(date(f.mtime_ns / 1000000000, 'unixepoch'), ''),
+       f.name
 FROM best b
 JOIN files f ON f.id = b.file_id
 JOIN folders d ON d.id = f.folder_id
 WHERE b.position = 1
-ORDER BY b.score
+ORDER BY b.name_match DESC, b.score
 LIMIT ?{limit_param}
 "#,
         filters = filters.join("\n      AND ")
@@ -125,25 +157,47 @@ LIMIT ?{limit_param}
         Ok((
             row.get::<_, Option<f64>>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, f64>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)? != 0,
+            row.get::<_, f64>(5)?,
             row.get::<_, String>(6)?,
             row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
         ))
     })?;
 
     let mut hits = Vec::new();
     for row in rows {
-        let (start, snippet, score, relative, folder, kind, modified) = row?;
+        let (
+            start,
+            snippet,
+            name_highlight,
+            name_match,
+            score,
+            relative,
+            folder,
+            kind,
+            modified,
+            name,
+        ) = row?;
         let kind = Kind::from_key(&kind)
             .with_context(|| format!("index contains an unknown file kind: {kind}"))?;
+        let snippet = collapse_whitespace(&snippet);
         hits.push(Hit {
             path: Path::new(&folder).join(&relative),
+            name,
             kind,
             modified,
             start,
-            snippet: collapse_whitespace(&snippet),
+            snippet: (!snippet.is_empty()).then_some(snippet),
+            name_highlight,
+            matched: if name_match {
+                MatchSource::Name
+            } else {
+                MatchSource::Content
+            },
             score,
         });
     }
@@ -152,6 +206,12 @@ LIMIT ?{limit_param}
 
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Convert internal highlight markers to the brackets used by the terminal.
+pub fn render_highlight(text: &str) -> String {
+    text.replace(HIGHLIGHT_OPEN, "[")
+        .replace(HIGHLIGHT_CLOSE, "]")
 }
 
 #[cfg(test)]
@@ -210,11 +270,89 @@ mod tests {
 
         let hits = search(&db, "invoice");
         assert_eq!(hits.len(), 2, "two segments in a.pdf become one hit");
-        assert!(hits.iter().all(|hit| hit.snippet.contains("[invoice]")));
+        assert!(hits.iter().all(|hit| {
+            hit.snippet
+                .as_deref()
+                .is_some_and(|snippet| render_highlight(snippet).contains("[invoice]"))
+        }));
         assert!(
             hits.iter()
                 .all(|hit| hit.path.parent().unwrap() == Path::new("/tmp/invoices"))
         );
+    }
+
+    #[test]
+    fn filename_matches_rank_before_content_matches() {
+        let (db, invoices, _) = setup();
+        add(
+            &db,
+            invoices,
+            "budget.pdf",
+            Kind::Pdf,
+            1,
+            &[segment("a quarterly summary")],
+        );
+        add(
+            &db,
+            invoices,
+            "notes.txt",
+            Kind::Text,
+            1,
+            &[segment("the budget and quarterly summary")],
+        );
+
+        let hits = search(&db, "budget");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "budget.pdf");
+        assert_eq!(hits[0].matched, MatchSource::Name);
+        assert!(render_highlight(&hits[0].name_highlight).contains("[budget]"));
+        assert_eq!(hits[1].name, "notes.txt");
+        assert_eq!(hits[1].matched, MatchSource::Content);
+    }
+
+    #[test]
+    fn terms_can_span_the_filename_and_content() {
+        let (db, invoices, _) = setup();
+        add(
+            &db,
+            invoices,
+            "invoice.pdf",
+            Kind::Pdf,
+            1,
+            &[segment("paid in 2024")],
+        );
+
+        let hits = search(&db, "invoice 2024");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched, MatchSource::Name);
+
+        assert_eq!(search(&db, "name:invoice").len(), 1);
+        assert_eq!(search(&db, "name:2024").len(), 0);
+        assert_eq!(search(&db, "name:invoic*").len(), 1);
+    }
+
+    #[test]
+    fn skipped_files_are_searchable_by_name() {
+        let (db, invoices, _) = setup();
+        db.record_status(
+            invoices,
+            "evicted.pdf",
+            Kind::Pdf,
+            10,
+            1,
+            crate::index::Status::Skipped,
+            Some("not downloaded"),
+        )
+        .unwrap();
+
+        let hits = search(&db, "evicted");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched, MatchSource::Name);
+        assert!(hits[0].snippet.is_none());
+
+        db.delete_file(db.folder_files(invoices).unwrap()[0].1)
+            .unwrap();
+        assert!(search(&db, "evicted").is_empty());
     }
 
     #[test]
