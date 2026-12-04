@@ -5,6 +5,7 @@ mod pipeline;
 mod pptx;
 mod probe;
 mod search;
+mod serve;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Persistent NDJSON JSON-RPC daemon over stdio.
+    Serve,
+    /// Permanently delete all local index data. Requires `--yes`.
+    Reset {
+        /// Confirm permanent reset.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Estimate indexing time for selected folders without extracting.
+    Estimate {
+        /// Folders to pre-scan.
+        #[arg(long, value_name = "PATH", required = true)]
+        folder: Vec<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the native folder picker and print the chosen path.
     Pick,
     /// Extract content from one file using the native pipeline.
@@ -122,6 +140,48 @@ fn run() -> Result<()> {
     };
 
     match cli.command {
+        Command::Serve => serve::run(&db_path)?,
+        Command::Reset { yes } => {
+            if !yes {
+                anyhow::bail!("refusing to reset without --yes");
+            }
+            index::db::reset_index(&db_path)?;
+            println!("reset local index at {}", db_path.display());
+        }
+        Command::Estimate { folder, json } => {
+            let estimate = index::estimate(&folder)?;
+            if json {
+                emit_json(serde_json::json!({
+                    "folders": estimate.folders, "files": estimate.files, "bytes": estimate.bytes,
+                    "kinds": {
+                        "text": estimate.kinds.text, "pdf": estimate.kinds.pdf, "word": estimate.kinds.word,
+                        "sheet": estimate.kinds.sheet, "slides": estimate.kinds.slides, "image": estimate.kinds.image,
+                        "audio": estimate.kinds.audio, "video": estimate.kinds.video,
+                    },
+                    "media_seconds": estimate.media_seconds, "audio_tracks": estimate.audio_tracks,
+                    "frames_to_ocr": estimate.frames_to_ocr, "skipped_problems": estimate.skipped_problems,
+                    "estimated_segments": estimate.estimated_segments,
+                    "estimated_seconds_min": estimate.estimated_seconds_min,
+                    "estimated_seconds_max": estimate.estimated_seconds_max,
+                    "confidence": estimate.confidence,
+                }));
+            } else {
+                println!(
+                    "files: {} · bytes: {} · media: {:.0}s",
+                    estimate.files, estimate.bytes, estimate.media_seconds
+                );
+                println!(
+                    "frames to OCR: {} · segments: ~{}",
+                    estimate.frames_to_ocr, estimate.estimated_segments
+                );
+                println!(
+                    "estimated: {}–{}s ({})",
+                    estimate.estimated_seconds_min,
+                    estimate.estimated_seconds_max,
+                    estimate.confidence
+                );
+            }
+        }
         Command::Pick => match macos::picker::choose_folder()? {
             Some(path) => println!("{}", path.display()),
             None => println!("cancelled"),

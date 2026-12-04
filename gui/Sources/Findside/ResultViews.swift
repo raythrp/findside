@@ -9,6 +9,7 @@ struct HighlightedText: View {
     var body: some View {
         Text(attributed)
             .font(font)
+            .allowsHitTesting(false)
     }
 
     private var attributed: AttributedString {
@@ -124,11 +125,13 @@ struct HitRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .allowsHitTesting(false)
 
                 if let snippet = hit.snippet, !snippet.isEmpty {
                     HighlightedText(raw: snippet, font: .callout, highlight: .accentColor)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                        .allowsHitTesting(false)
                 }
             }
         }

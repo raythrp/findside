@@ -83,6 +83,22 @@ public struct Engine: Sendable {
         }
     }
 
+    /// Reset app + delete all local index data. Requires explicit confirmation.
+    public func resetApp() async throws {
+        let result = try await run(["reset", "--yes"])
+        try ensureSuccess(result)
+    }
+
+    /// Pre-scan selected folders for an onboarding time estimate.
+    public func estimateOnboarding(urls: [URL]) async throws -> OnboardingEstimate {
+        guard !urls.isEmpty else { throw EngineError("No folders selected.") }
+        var arguments = ["estimate", "--json"]
+        for url in urls { arguments += ["--folder", url.path] }
+        let result = try await run(arguments)
+        try ensureSuccess(result)
+        return try JSONDecoder().decode(OnboardingEstimate.self, from: result.stdout)
+    }
+
     /// Permanently remove a folder from the local index and free storage.
     public func removeFolder(url: URL) async throws -> RemovedFolderResult {
         let result = try await run(["remove-folder", "--folder", url.path, "--json"])

@@ -14,6 +14,31 @@ public struct RemovedFolderResult: Decodable, Sendable {
     }
 }
 
+public struct OnboardingEstimate: Decodable, Sendable {
+    public let folders: Int
+    public let files: Int
+    public let bytes: Int64
+    public let mediaSeconds: Double
+    public let audioTracks: Int
+    public let framesToOcr: Int
+    public let skippedProblems: Int
+    public let estimatedSegments: Int
+    public let estimatedSecondsMin: Int
+    public let estimatedSecondsMax: Int
+    public let confidence: String
+
+    enum CodingKeys: String, CodingKey {
+        case folders, files, bytes, confidence
+        case mediaSeconds = "media_seconds"
+        case audioTracks = "audio_tracks"
+        case framesToOcr = "frames_to_ocr"
+        case skippedProblems = "skipped_problems"
+        case estimatedSegments = "estimated_segments"
+        case estimatedSecondsMin = "estimated_seconds_min"
+        case estimatedSecondsMax = "estimated_seconds_max"
+    }
+}
+
 public struct SearchResponse: Decodable, Sendable {
     public let query: String
     public let count: Int

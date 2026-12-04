@@ -11,6 +11,37 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::extract::Kind;
 use crate::pipeline::Segment;
 
+/// Delete the on-disk index and WAL files. Does not touch indexed source files.
+/// Caller must drop any open `Db` first.
+pub fn reset_index(db_path: &Path) -> Result<()> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    for path in [
+        db_path.to_path_buf(),
+        sibling(db_path, "wal"),
+        sibling(db_path, "shm"),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("could not remove {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let name = db_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("index.sqlite");
+    db_path.with_file_name(format!("{name}-{suffix}"))
+}
+
 const SCHEMA_VERSION: i64 = 3;
 
 /// Bump a version when its extractor starts producing different segments.
@@ -200,7 +231,8 @@ impl Db {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;
-             PRAGMA journal_mode = WAL;",
+             PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;",
         )?;
 
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -14,6 +15,17 @@ struct FindsideApp: App {
         }
         .defaultSize(width: 1_020, height: 700)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Settings…") { model.showingSettings = true }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+
+            // Explicit Quit even during onboarding / disabled sheets.
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit Findside") { NSApplication.shared.terminate(nil) }
+                    .keyboardShortcut("q", modifiers: .command)
+            }
+
             CommandGroup(replacing: .newItem) {}
 
             CommandGroup(after: .newItem) {

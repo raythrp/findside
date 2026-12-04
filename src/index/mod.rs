@@ -47,6 +47,7 @@ pub struct Summary {
     pub segments: usize,
     pub chars: usize,
     pub duration: Duration,
+    pub cancelled: bool,
 }
 
 pub enum Progress {
@@ -68,7 +69,123 @@ pub enum Progress {
     },
 }
 
+pub const DEFAULT_FRAME_INTERVAL: f64 = 2.0;
+pub const DEFAULT_MAX_VIDEO_FRAMES: usize = 600;
+
+#[derive(Default, Debug)]
+pub struct KindCounts {
+    pub text: usize,
+    pub pdf: usize,
+    pub word: usize,
+    pub sheet: usize,
+    pub slides: usize,
+    pub image: usize,
+    pub audio: usize,
+    pub video: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct Estimate {
+    pub folders: usize,
+    pub files: usize,
+    pub bytes: i64,
+    pub kinds: KindCounts,
+    pub media_seconds: f64,
+    pub audio_tracks: usize,
+    pub frames_to_ocr: usize,
+    pub skipped_problems: usize,
+    pub estimated_segments: usize,
+    pub estimated_seconds_min: u64,
+    pub estimated_seconds_max: u64,
+    pub confidence: &'static str,
+}
+
+/// Pre-scan selected folders and estimate indexing time without extracting content.
+pub fn estimate(folders: &[PathBuf]) -> Result<Estimate> {
+    let mut out = Estimate {
+        folders: folders.len(),
+        ..Default::default()
+    };
+    let mut audio_seconds = 0.0;
+    let mut video_seconds = 0.0;
+
+    for folder in folders {
+        let root = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+        let scan = scan::collect(&root);
+
+        out.skipped_problems += scan.errors.len() + scan.placeholders.len();
+
+        for file in scan.files {
+            out.files += 1;
+            out.bytes += file.size.max(0);
+            match file.kind {
+                Kind::Text => out.kinds.text += 1,
+                Kind::Pdf => out.kinds.pdf += 1,
+                Kind::WordProcessing => out.kinds.word += 1,
+                Kind::Spreadsheet => out.kinds.sheet += 1,
+                Kind::Presentation => out.kinds.slides += 1,
+                Kind::Image => out.kinds.image += 1,
+                Kind::Audio => out.kinds.audio += 1,
+                Kind::Video => out.kinds.video += 1,
+            }
+
+            if file.kind == Kind::Audio || file.kind == Kind::Video {
+                let duration = media_duration(&file.absolute).unwrap_or(0.0);
+                out.media_seconds += duration;
+                if file.kind == Kind::Audio {
+                    audio_seconds += duration;
+                    out.estimated_segments += duration.ceil() as usize / 8 + 1;
+                } else {
+                    video_seconds += duration;
+                    let frames = (duration / DEFAULT_FRAME_INTERVAL).ceil() as usize;
+                    out.frames_to_ocr += frames.min(DEFAULT_MAX_VIDEO_FRAMES);
+                    out.estimated_segments +=
+                        frames.min(DEFAULT_MAX_VIDEO_FRAMES) + duration.ceil() as usize / 8;
+                    if macos::media::has_audio_track(&file.absolute).unwrap_or(false) {
+                        out.audio_tracks += 1;
+                        out.estimated_segments += duration.ceil() as usize / 8;
+                    }
+                }
+            } else {
+                out.estimated_segments += 1;
+            }
+        }
+    }
+
+    // Empirical ranges. Speech + OCR dominate; no guarantee.
+    let media = audio_seconds * 0.10 + video_seconds * 0.35;
+    let frames = out.frames_to_ocr as f64 * 0.08;
+    let docs = out.files as f64 * 0.02 + (out.bytes as f64 / 1_000_000.0) * 0.05;
+    let seconds = media + frames + docs + out.kinds.image as f64 * 0.15;
+
+    out.estimated_seconds_min = seconds.floor().max(1.0) as u64;
+    out.estimated_seconds_max = (seconds * 3.0 + 5.0).ceil() as u64;
+    out.confidence = if out.skipped_problems == 0 {
+        "medium"
+    } else {
+        "low"
+    };
+    Ok(out)
+}
+
+fn media_duration(path: &std::path::Path) -> Option<f64> {
+    let url = macos::media::file_url(path).ok()?;
+    // SAFETY: URL points at an existing media file.
+    let asset = unsafe { objc2_av_foundation::AVURLAsset::assetWithURL(&url) };
+    macos::media::load_duration(&asset).ok()
+}
+
 pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Result<Summary> {
+    run_with_cancel(db, options, progress, None)
+}
+
+/// `cancel`, when set, stops before the next file and disables pruning.
+pub fn run_with_cancel(
+    db: &Db,
+    options: &Options,
+    progress: &mut dyn FnMut(Progress),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Summary> {
     let started = Instant::now();
     let extract_options = pipeline::Options {
         allow_network: options.allow_network,
@@ -136,6 +253,10 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
     let mut media_reason: Option<String> = None;
 
     for (index, file) in scan.files.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            summary.cancelled = true;
+            break;
+        }
         let relative = file.relative.to_string_lossy().into_owned();
         seen.insert(relative.clone());
         summary.discovered += 1;
@@ -240,7 +361,7 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
 
     // Only prune when the walk completed cleanly: an unreadable directory must
     // not look like a mass deletion.
-    if scan.errors.is_empty() {
+    if scan.errors.is_empty() && !summary.cancelled {
         for (path, id) in db.folder_files(folder_id)? {
             if !seen.contains(&path) {
                 db.delete_file(id)?;
@@ -250,7 +371,9 @@ pub fn run(db: &Db, options: &Options, progress: &mut dyn FnMut(Progress)) -> Re
         }
     }
 
-    db.mark_folder_indexed(folder_id, now())?;
+    if !summary.cancelled {
+        db.mark_folder_indexed(folder_id, now())?;
+    }
     summary.duration = started.elapsed();
     Ok(summary)
 }

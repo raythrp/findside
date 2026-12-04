@@ -122,6 +122,7 @@ final class AppModel: ObservableObject {
 
     /// Folder awaiting confirmation for permanent removal. No deletion until confirmed.
     @Published var pendingFolderRemoval: FolderInfo?
+    @Published var pendingAppReset = false
 
     @Published private(set) var hits: [SearchHit] = []
     @Published private(set) var isSearching = false
@@ -133,6 +134,18 @@ final class AppModel: ObservableObject {
     /// Silent background re-index of already-added folders on app reopen.
     @Published private(set) var isReindexing = false
 
+    /// First-open onboarding carousel. Once finished it can't be backed into.
+    @Published var hasCompletedOnboarding: Bool
+    @Published var showingSettings = false
+    @Published var autoIndexOnReopen: Bool
+    @Published var onboardingStep = 0
+    @Published var onboardingSelectedFolders: [URL] = []
+    @Published var onboardingEstimate: OnboardingEstimate?
+    @Published var isEstimatingOnboarding = false
+
+    static let onboardingCompletedKey = "hasCompletedOnboarding"
+    static let autoIndexOnReopenKey = "autoIndexOnReopen"
+
     let engine: Engine?
     let engineError: String?
 
@@ -141,9 +154,12 @@ final class AppModel: ObservableObject {
     /// Silent background re-index task; cancelled by user-initiated indexing.
     private var reindexTask: Task<Void, Never>?
     private var searchGeneration = 0
-    private var didStart = false
+    private(set) var didStart = false
 
     init() {
+        let defaults = UserDefaults.standard
+        hasCompletedOnboarding = defaults.bool(forKey: Self.onboardingCompletedKey)
+        autoIndexOnReopen = defaults.object(forKey: Self.autoIndexOnReopenKey) == nil ? true : defaults.bool(forKey: Self.autoIndexOnReopenKey)
         do {
             engine = try Engine()
             engineError = nil
@@ -200,6 +216,63 @@ final class AppModel: ObservableObject {
         guard !didStart else { return }
         didStart = true
         await refreshStatus()
+        if autoIndexOnReopen { reindexAllFoldersInBackground() }
+    }
+
+    // MARK: - Onboarding
+
+    func chooseOnboardingFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Select"
+        panel.message = "Choose folders to index."
+        if panel.runModal() == .OK {
+            onboardingSelectedFolders.append(contentsOf: panel.urls)
+            var seen = Set<String>()
+            onboardingSelectedFolders = onboardingSelectedFolders.filter { seen.insert($0.path).inserted }
+        }
+    }
+
+    func addSuggestedOnboardingFolder(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if !onboardingSelectedFolders.contains(url) { onboardingSelectedFolders.append(url) }
+    }
+
+    func removeOnboardingFolder(_ url: URL) {
+        onboardingSelectedFolders.removeAll { $0 == url }
+    }
+
+    func onboardingBack() { onboardingStep = max(0, onboardingStep - 1) }
+
+    func onboardingNext() {
+        onboardingStep = min(2, onboardingStep + 1)
+        if onboardingStep == 1 { Task { await estimateOnboarding() } }
+    }
+
+    func estimateOnboarding() async {
+        guard let engine, !onboardingSelectedFolders.isEmpty else { return }
+        isEstimatingOnboarding = true
+        defer { isEstimatingOnboarding = false }
+        do {
+            onboardingEstimate = try await engine.estimateOnboarding(urls: onboardingSelectedFolders)
+        } catch {
+            onboardingEstimate = nil
+            alert = AlertState(title: "Could not estimate", message: error.localizedDescription)
+        }
+    }
+
+    /// Finish onboarding and start background indexing. Cannot go back.
+    func finishOnboarding() {
+        hasCompletedOnboarding = true
+        UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
+        onboardingStep = 2
+
+        let folders = onboardingSelectedFolders
+        for folder in folders {
+            beginIndexing(folder: folder)
+        }
         reindexAllFoldersInBackground()
     }
 
@@ -287,6 +360,11 @@ final class AppModel: ObservableObject {
     /// mtime + extractor version) are not re-extracted; new/changed files are.
     /// A lightweight reconciliation walk still detects new/deleted files.
     /// Silent: no Indexing sheet. Skipped while user-initiated indexing runs.
+    func setAutoIndexOnReopen(_ enabled: Bool) {
+        autoIndexOnReopen = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoIndexOnReopenKey)
+    }
+
     func reindexAllFoldersInBackground() {
         guard let engine else { return }
         guard indexing?.phase.isRunning != true, indexTask == nil else { return }
@@ -376,6 +454,28 @@ final class AppModel: ObservableObject {
             )
         }
     }
+
+    /// Reset app + delete all local index data. Only after confirmation dialog.
+    func confirmResetApp() async {
+        reindexTask?.cancel(); reindexTask = nil; isReindexing = false
+        indexTask?.cancel(); indexTask = nil
+        pendingFolderRemoval = nil
+        pendingAppReset = false
+        do {
+            try await engine?.resetApp()
+            query = ""; kindFilter = .all; folderFilter = nil; selection = nil; player = nil
+            hits = []; status = nil; foldersFilterClear(); onboardingSelectedFolders = []; onboardingStep = 0; onboardingEstimate = nil
+            hasCompletedOnboarding = false
+            UserDefaults.standard.removeObject(forKey: Self.onboardingCompletedKey)
+            setAutoIndexOnReopen(true)
+            showingSettings = false
+            await refreshStatus(); scheduleSearch(delay: .zero)
+        } catch {
+            alert = AlertState(title: "Could not reset app", message: error.localizedDescription)
+        }
+    }
+
+    func foldersFilterClear() {}
 
     // MARK: - Indexing
 

@@ -11,5 +11,19 @@ struct ContentView: View {
             DetailView(model: model)
         }
         .navigationSplitViewStyle(.balanced)
+        .sheet(
+            isPresented: Binding(
+                get: { model.didStart && !model.hasCompletedOnboarding },
+                set: { _ in }
+            )
+        ) {
+            OnboardingView(model: model)
+                .interactiveDismissDisabled()
+        }
+        .onKeyPress(.space) {
+            guard model.player == nil, model.pendingFolderRemoval == nil else { return .ignored }
+            model.toggleQuickLook()
+            return .handled
+        }
     }
 }

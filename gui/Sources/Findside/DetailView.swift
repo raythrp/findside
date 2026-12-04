@@ -14,9 +14,7 @@ struct DetailView: View {
             )
             .toolbar { toolbarContent }
             .safeAreaInset(edge: .bottom, spacing: 0) { resultBar }
-            .sheet(item: $model.indexing) { _ in
-                IndexingSheet(model: model)
-            }
+            .sheet(isPresented: $model.showingSettings) { SettingsView(model: model) }
             .sheet(isPresented: $model.showingProblems) {
                 ProblemsSheet(model: model)
             }
@@ -93,15 +91,13 @@ struct DetailView: View {
                                 Button("Show in Finder") { model.reveal(hit) }
                             }
                             .simultaneousGesture(
-                                TapGesture(count: 2).onEnded {
-                                    model.openResult(hit)
+                                TapGesture(count: 1).onEnded {
+                                    model.selection = hit.id
                                 }
                             )
-                            .background(
-                                DeepClickOverlay {
-                                    // Deep click selects? We keep selection separate; preview this hit.
-                                    model.selection = hit.id
-                                    model.toggleQuickLook()
+                            .simultaneousGesture(
+                                TapGesture(count: 2).onEnded {
+                                    model.openResult(hit)
                                 }
                             )
                     }
@@ -264,6 +260,21 @@ struct DetailView: View {
                 Text("Reindexing…")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
+            }
+
+            if let indexing = model.indexing {
+                ProgressView(value: indexing.phase.isRunning ? indexing.fraction : 1)
+                    .progressViewStyle(.linear)
+                    .frame(width: 90)
+                Text(indexing.title + (indexing.total > 0 ? " · \(indexing.done)/\(indexing.total)" : ""))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if indexing.phase.isRunning {
+                    Button("Cancel") { model.cancelIndexing() }.controlSize(.small)
+                } else {
+                    Button("Dismiss") { model.dismissIndexing() }.controlSize(.small)
+                }
             }
 
             if model.hasSearchText, model.searchError == nil {

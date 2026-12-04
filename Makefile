@@ -23,6 +23,13 @@ gui-test:
 build:
 	cargo build --release
 
+.PHONY: reset-app
+reset-app:
+	-killall FindsideApp
+	cargo run --quiet -- reset --yes
+	-defaults delete io.github.raythrp.findside
+	@echo "reset app + local index; source files untouched"
+
 bundle:
 	scripts/bundle.sh
 

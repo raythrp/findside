@@ -98,13 +98,6 @@ struct SidebarView: View {
                 .foregroundStyle(.orange)
             }
 
-            Button {
-                model.chooseFolder()
-            } label: {
-                Label("Index Folder…", systemImage: "folder.badge.plus")
-                    .frame(maxWidth: .infinity)
-            }
-            .controlSize(.small)
         }
         .padding(12)
         .background(.bar)
