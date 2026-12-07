@@ -53,16 +53,19 @@ enum KindFilter: String, CaseIterable, Identifiable {
 struct IndexingState: Identifiable {
     enum Phase: Equatable {
         case running
+        case paused
         case finished
         case failed(String)
         case cancelled
 
         var isRunning: Bool { self == .running }
+        var isPaused: Bool { self == .paused }
     }
 
     let id = UUID()
     let folder: URL
     var phase: Phase = .running
+    let startedAt = Date()
     var total = 0
     var done = 0
     var currentPath: String?
@@ -83,9 +86,26 @@ struct IndexingState: Identifiable {
         return min(1, Double(done) / Double(total))
     }
 
+    var remainingSeconds: Int? {
+        guard phase == .running, done > 0, total > done else { return nil }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        guard elapsed > 0.2 else { return nil }
+        let secondsPerFile = elapsed / Double(done)
+        return max(1, Int((secondsPerFile * Double(total - done)).rounded()))
+    }
+
+    var remainingLabel: String? {
+        guard let seconds = remainingSeconds else { return nil }
+        if seconds < 60 { return "~\(seconds)s left" }
+        let minutes = seconds / 60
+        let rest = seconds % 60
+        return rest == 0 ? "~\(minutes)m left" : "~\(minutes)m \(rest)s left"
+    }
+
     var title: String {
         switch phase {
         case .running: "Indexing \(folder.lastPathComponent)"
+        case .paused: "Paused indexing \(folder.lastPathComponent)"
         case .finished: "Finished indexing \(folder.lastPathComponent)"
         case .failed: "Indexing failed"
         case .cancelled: "Indexing cancelled"
@@ -117,7 +137,9 @@ final class AppModel: ObservableObject {
     @Published var selection: SearchHit.ID?
     @Published var player: PlayerState?
     @Published var showingProblems = false
-    @Published var indexing: IndexingState?
+    /// The folder currently shown in the indexing progress UI. Other folders
+    /// can keep indexing in the background.
+    @Published private(set) var indexing: IndexingState?
     @Published var alert: AlertState?
 
     /// Folder awaiting confirmation for permanent removal. No deletion until confirmed.
@@ -146,27 +168,73 @@ final class AppModel: ObservableObject {
     static let onboardingCompletedKey = "hasCompletedOnboarding"
     static let autoIndexOnReopenKey = "autoIndexOnReopen"
 
-    let engine: Engine?
+    private(set) var engine: Engine?
+    private(set) var persistentEngine: PersistentEngine?
     let engineError: String?
 
     private var searchTask: Task<Void, Never>?
-    private var indexTask: Task<Void, Never>?
+    /// Per-folder indexing; adding/removing other folders doesn't cancel these.
+    private var indexTasks: [String: Task<Void, Never>] = [:]
+    /// All per-folder states, including folders not currently displayed.
+    private var indexingStates: [String: IndexingState] = [:]
+    private var displayedIndexingKey: String?
+    /// Identifies the current run for a folder so a cancelled run can't clear a
+    /// newer resume of the same folder.
+    private var indexRuns: [String: UUID] = [:]
     /// Silent background re-index task; cancelled by user-initiated indexing.
     private var reindexTask: Task<Void, Never>?
     private var searchGeneration = 0
     private(set) var didStart = false
+    private var pressureMonitor: Any?
 
     init() {
         let defaults = UserDefaults.standard
         hasCompletedOnboarding = defaults.bool(forKey: Self.onboardingCompletedKey)
         autoIndexOnReopen = defaults.object(forKey: Self.autoIndexOnReopenKey) == nil ? true : defaults.bool(forKey: Self.autoIndexOnReopenKey)
+
+        var startupError: String?
         do {
             engine = try Engine()
-            engineError = nil
         } catch {
             engine = nil
-            engineError = error.localizedDescription
+            startupError = error.localizedDescription
         }
+        engineError = startupError
+        persistentEngine = nil
+        if let cliURL = engine?.cliURL ?? Engine.locateCLI() {
+            let dbPath = ProcessInfo.processInfo.environment["FINDSIDE_DB"]
+            persistentEngine = try? PersistentEngine(cliURL: cliURL, dbPath: dbPath)
+        }
+    }
+
+    /// Start the persistent daemon if it isn't running. Used after reset.
+    private func startPersistentEngine() {
+        guard let cliURL = engine?.cliURL ?? Engine.locateCLI() else {
+            persistentEngine = nil
+            return
+        }
+        let dbPath = ProcessInfo.processInfo.environment["FINDSIDE_DB"]
+        persistentEngine = try? PersistentEngine(cliURL: cliURL, dbPath: dbPath)
+    }
+
+    var hasActiveIndexing: Bool {
+        indexingStates.values.contains { $0.phase.isRunning }
+    }
+
+    var activeIndexingCount: Int {
+        indexingStates.values.filter { $0.phase.isRunning }.count
+    }
+
+    var indexingFolders: [IndexingState] {
+        indexingStates.values.sorted { $0.folder.path < $1.folder.path }
+    }
+
+    /// Switch the progress bar to another folder indexing in the background.
+    func showIndexing(folderPath: String) {
+        let key = URL(fileURLWithPath: folderPath).standardizedFileURL.path
+        guard let state = indexingStates[key] else { return }
+        displayedIndexingKey = key
+        indexing = state
     }
 
     var folders: [FolderInfo] {
@@ -215,8 +283,30 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !didStart else { return }
         didStart = true
+        installDeepClickMonitor()
         await refreshStatus()
         if autoIndexOnReopen { reindexAllFoldersInBackground() }
+    }
+
+    /// Finder-style Force Click / deep click previews the selected result.
+    /// A local monitor works without a full-screen overlay stealing the
+    /// List's normal single-click selection.
+    private func installDeepClickMonitor() {
+        guard pressureMonitor == nil else { return }
+        pressureMonitor = NSEvent.addLocalMonitorForEvents(matching: .pressure) {
+            [weak self] event in
+            guard event.stage == 2 else { return event }
+            Task { @MainActor in
+                self?.handleDeepClick()
+            }
+            return event
+        }
+    }
+
+    private func handleDeepClick() {
+        guard player == nil, pendingFolderRemoval == nil, !showingProblems else { return }
+        guard selectedHit != nil else { return }
+        toggleQuickLook()
     }
 
     // MARK: - Onboarding
@@ -290,7 +380,7 @@ final class AppModel: ObservableObject {
             elapsedMs = 0
             return
         }
-        guard let engine else {
+        guard engine != nil || persistentEngine != nil else {
             hits = []
             searchError = engineError
             return
@@ -307,8 +397,9 @@ final class AppModel: ObservableObject {
             guard !Task.isCancelled else { return }
 
             do {
-                let response = try await engine.search(composed, limit: 250)
-                guard !Task.isCancelled, let self, generation == self.searchGeneration else {
+                guard let self else { return }
+                let response = try await self.performSearch(composed)
+                guard !Task.isCancelled, generation == self.searchGeneration else {
                     return
                 }
                 hits = response.results
@@ -331,12 +422,49 @@ final class AppModel: ObservableObject {
 
     // MARK: - Status
 
+    private func performSearch(_ composed: String) async throws -> SearchResponse {
+        if let persistentEngine {
+            do {
+                return try await persistentEngine.search(composed, limit: 250)
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                // The daemon may have exited; the one-shot CLI still works.
+                if let engine {
+                    return try await engine.search(composed, limit: 250)
+                }
+                throw error
+            }
+        }
+        guard let engine else {
+            throw EngineError(engineError ?? "The findside engine is unavailable.")
+        }
+        return try await engine.search(composed, limit: 250)
+    }
+
+    private func performStatus() async throws -> StatusResponse {
+        if let persistentEngine {
+            do {
+                return try await persistentEngine.status()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if let engine {
+                    return try await engine.status()
+                }
+                throw error
+            }
+        }
+        guard let engine else {
+            throw EngineError(engineError ?? "The findside engine is unavailable.")
+        }
+        return try await engine.status()
+    }
+
     func refreshStatus() async {
-        guard let engine else { return }
+        guard engine != nil || persistentEngine != nil else { return }
         isLoadingStatus = true
         defer { isLoadingStatus = false }
         do {
-            let response = try await engine.status()
+            let response = try await performStatus()
             status = response
             statusError = nil
             if let folder = folderFilter,
@@ -366,8 +494,8 @@ final class AppModel: ObservableObject {
     }
 
     func reindexAllFoldersInBackground() {
-        guard let engine else { return }
-        guard indexing?.phase.isRunning != true, indexTask == nil else { return }
+        guard engine != nil || persistentEngine != nil else { return }
+        guard !hasActiveIndexing else { return }
         guard reindexTask == nil else { return }
 
         // Snapshot after refreshStatus(); don't reindex transient state.
@@ -381,18 +509,15 @@ final class AppModel: ObservableObject {
             for folder in folders {
                 if Task.isCancelled { break }
                 // Another reindex pass is pointless while user indexing runs.
-                if indexing?.phase.isRunning == true { break }
+                if hasActiveIndexing { break }
 
                 do {
                     // No `force`: only changed/new files are re-extracted.
                     // `skipProblems`: files listed as problems are left as-is.
-                    for try await _ in engine.index(
+                    try await consumeIndex(
                         folder: folder,
-                        allowNetwork: false,
                         skipProblems: true
-                    ) {
-                        if Task.isCancelled { break }
-                    }
+                    ) { _ in }
                 } catch {
                     // Background reindex stays silent; surface via status.
                 }
@@ -426,43 +551,66 @@ final class AppModel: ObservableObject {
         // `confirmationDialog` may clear `isPresented` before invoking the
         // button. Prefer the `presenting` value; don't rely solely on @Published.
         let folder = selected ?? pendingFolderRemoval
-        guard let folder, let engine else {
+        guard let folder, engine != nil || persistentEngine != nil else {
             pendingFolderRemoval = nil
             return
         }
-        let url = URL(fileURLWithPath: folder.path)
+        let url = URL(fileURLWithPath: folder.path).standardizedFileURL
         let wasFiltered = folderFilter == folder.path
+        let folderKey = url.path
 
-        // Stop background/user work so it can't write while we delete.
-        reindexTask?.cancel()
-        reindexTask = nil
-        isReindexing = false
-        indexTask?.cancel()
-        indexTask = nil
+        // Cancel ONLY this folder's work; leave other folders running.
+        cancelFolderRun(folderKey, removeState: true)
+        await persistentEngine?.cancelIndex(folder: url)
 
         pendingFolderRemoval = nil
 
         do {
-            _ = try await engine.removeFolder(url: url)
+            if let persistentEngine {
+                do {
+                    _ = try await persistentEngine.removeFolder(url: url)
+                } catch {
+                    if let engine {
+                        _ = try await engine.removeFolder(url: url)
+                    } else {
+                        throw error
+                    }
+                }
+            } else if let engine {
+                _ = try await engine.removeFolder(url: url)
+            }
             if wasFiltered { folderFilter = nil }
-            await refreshStatus()
-            scheduleSearch(delay: .zero)
-        } catch {
-            alert = AlertState(
-                title: "Could not remove folder",
-                message: error.localizedDescription
-            )
-        }
+            await refreshStatus(); scheduleSearch(delay: .zero)
+        } catch { alert = AlertState(title: "Could not remove folder", message: error.localizedDescription) }
     }
 
     /// Reset app + delete all local index data. Only after confirmation dialog.
     func confirmResetApp() async {
         reindexTask?.cancel(); reindexTask = nil; isReindexing = false
-        indexTask?.cancel(); indexTask = nil
+        for key in Array(indexTasks.keys) { cancelFolderRun(key, removeState: true) }
+        indexingStates.removeAll()
+        indexRuns.removeAll()
+        displayedIndexingKey = nil
+        indexing = nil
         pendingFolderRemoval = nil
         pendingAppReset = false
+
+        // The daemon owns an open handle; stop it before deleting the database.
+        if let persistentEngine { await persistentEngine.shutdown() }
+        persistentEngine = nil
+
         do {
-            try await engine?.resetApp()
+            let resetEngine: Engine
+            if let engine {
+                resetEngine = engine
+            } else if let cliURL = Engine.locateCLI() {
+                resetEngine = try Engine(cliURL: cliURL)
+                engine = resetEngine
+            } else {
+                throw EngineError("The findside engine is unavailable.")
+            }
+            try await resetEngine.resetApp()
+            startPersistentEngine()
             query = ""; kindFilter = .all; folderFilter = nil; selection = nil; player = nil
             hits = []; status = nil; foldersFilterClear(); onboardingSelectedFolders = []; onboardingStep = 0; onboardingEstimate = nil
             hasCompletedOnboarding = false
@@ -471,6 +619,7 @@ final class AppModel: ObservableObject {
             showingSettings = false
             await refreshStatus(); scheduleSearch(delay: .zero)
         } catch {
+            startPersistentEngine()
             alert = AlertState(title: "Could not reset app", message: error.localizedDescription)
         }
     }
@@ -492,55 +641,189 @@ final class AppModel: ObservableObject {
     }
 
     func beginIndexing(folder: URL) {
-        guard let engine else {
+        guard engine != nil || persistentEngine != nil else {
             alert = AlertState(title: "Engine unavailable", message: engineError ?? "")
             return
         }
 
-        // User-initiated indexing takes precedence over background reindex.
-        reindexTask?.cancel()
-        reindexTask = nil
-        isReindexing = false
+        let standardized = folder.standardizedFileURL
+        let folderKey = standardized.path
 
-        indexTask?.cancel()
-        indexing = IndexingState(folder: folder)
+        // Adding a folder doesn't cancel other folders. Drop stale completed
+        // rows so the progress bar switches to the new run.
+        let staleKeys = indexingStates.compactMap { key, state in
+            key != folderKey && !state.phase.isRunning && !state.phase.isPaused ? key : nil
+        }
+        for key in staleKeys {
+            indexingStates.removeValue(forKey: key)
+        }
 
-        indexTask = Task { [weak self] in
+        var state = IndexingState(folder: standardized)
+        state.phase = .running
+        indexingStates[folderKey] = state
+        displayedIndexingKey = folderKey
+        indexing = state
+        startIndexTask(folder: standardized, key: folderKey)
+    }
+
+    /// Run one folder through the persistent daemon, falling back to the
+    /// one-shot CLI when the daemon is unavailable. Per-folder, so adding or
+    /// removing a different folder never stops this run.
+    private func consumeIndex(
+        folder: URL,
+        skipProblems: Bool,
+        onEvent: (IndexEvent) -> Void
+    ) async throws {
+        if let persistentEngine {
+            do {
+                for try await event in await persistentEngine.indexFolder(
+                    folder: folder,
+                    allowNetwork: false,
+                    skipProblems: skipProblems
+                ) {
+                    if Task.isCancelled { throw CancellationError() }
+                    onEvent(event)
+                }
+                if Task.isCancelled { throw CancellationError() }
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                // Fall through to the one-shot engine. Indexing is incremental,
+                // so redoing any files is safe.
+            }
+        }
+
+        guard let engine else {
+            throw EngineError(engineError ?? "The findside engine is unavailable.")
+        }
+        for try await event in engine.index(
+            folder: folder,
+            allowNetwork: false,
+            skipProblems: skipProblems
+        ) {
+            if Task.isCancelled { throw CancellationError() }
+            onEvent(event)
+        }
+        if Task.isCancelled { throw CancellationError() }
+    }
+
+    private func startIndexTask(folder: URL, key: String) {
+        // Cancel and invalidate any previous run for this folder. Its completion
+        // handler checks the run id and won't touch the new state.
+        indexRuns[key] = nil
+        indexTasks[key]?.cancel()
+        indexTasks[key] = nil
+
+        let runID = UUID()
+        indexRuns[key] = runID
+        indexTasks[key] = Task { [weak self] in
             guard let self else { return }
             do {
-                for try await event in engine.index(folder: folder, allowNetwork: false) {
-                    if Task.isCancelled { break }
-                    apply(event)
+                try await consumeIndex(folder: folder, skipProblems: true) { event in
+                    self.apply(event, folderKey: key)
                 }
-                if Task.isCancelled {
-                    await refreshStatus()
-                    scheduleSearch(delay: .zero)
-                    return
-                }
-                if indexing?.phase == .running {
-                    indexing?.phase = .finished
-                }
+                self.finishIndexRun(
+                    key: key,
+                    runID: runID,
+                    cancelled: Task.isCancelled
+                )
+            } catch is CancellationError {
+                self.finishIndexRun(key: key, runID: runID, cancelled: true)
             } catch {
                 if Task.isCancelled {
-                    await refreshStatus()
-                    scheduleSearch(delay: .zero)
-                    return
+                    self.finishIndexRun(key: key, runID: runID, cancelled: true)
+                } else {
+                    self.failIndexRun(
+                        key: key,
+                        runID: runID,
+                        message: error.localizedDescription
+                    )
                 }
-                indexing?.phase = .failed(error.localizedDescription)
             }
+        }
+    }
 
+    private func cancelFolderRun(_ key: String, removeState: Bool) {
+        indexRuns[key] = nil
+        indexTasks[key]?.cancel()
+        indexTasks[key] = nil
+
+        if removeState {
+            indexingStates.removeValue(forKey: key)
+        }
+
+        if displayedIndexingKey == key && indexingStates[key] == nil {
+            displayedIndexingKey = nextDisplayedKey()
+            indexing = displayedIndexingKey.flatMap { indexingStates[$0] }
+        }
+    }
+
+    private func nextDisplayedKey() -> String? {
+        if let active = indexingStates.first(where: { $0.value.phase.isRunning })?.key {
+            return active
+        }
+        if let paused = indexingStates.first(where: { $0.value.phase.isPaused })?.key {
+            return paused
+        }
+        return indexingStates.keys.sorted().first
+    }
+
+    private func finishIndexRun(key: String, runID: UUID, cancelled: Bool) {
+        guard indexRuns[key] == runID else { return }
+        indexRuns[key] = nil
+        indexTasks[key] = nil
+
+        if var state = indexingStates[key] {
+            if cancelled {
+                if state.phase.isRunning { state.phase = .cancelled }
+            } else if state.phase.isRunning {
+                state.phase = .finished
+            }
+            if displayedIndexingKey == key {
+                indexingStates[key] = state
+                indexing = state
+            } else {
+                // Don't accumulate invisible completed folders.
+                indexingStates.removeValue(forKey: key)
+            }
+        }
+
+        Task {
             await refreshStatus()
             scheduleSearch(delay: .zero)
         }
     }
 
-    private func apply(_ event: IndexEvent) {
-        guard var state = indexing else { return }
+    private func failIndexRun(key: String, runID: UUID, message: String) {
+        guard indexRuns[key] == runID else { return }
+        indexRuns[key] = nil
+        indexTasks[key] = nil
+
+        if var state = indexingStates[key] {
+            state.phase = .failed(message)
+            indexingStates[key] = state
+            if displayedIndexingKey == key { indexing = state }
+        }
+
+        Task {
+            await refreshStatus()
+            scheduleSearch(delay: .zero)
+        }
+    }
+
+    private func apply(_ event: IndexEvent, folderKey: String) {
+        guard var state = indexingStates[folderKey] else { return }
         switch event.event {
-        case "discovered":
+        case "start", "discovered":
+            state.phase = .running
             state.total = event.total ?? state.total
         case "file":
-            state.done = event.done ?? state.done
+            // Resume re-emits unchanged files from `scan.files`. Never move
+            // displayed progress backwards; progress only advances to total.
+            let incoming = event.done ?? state.done
+            state.done = max(state.done, incoming)
             state.total = event.total ?? state.total
             state.currentPath = event.path
         case "warning":
@@ -565,23 +848,53 @@ final class AppModel: ObservableObject {
         default:
             break
         }
+        indexingStates[folderKey] = state
+        if displayedIndexingKey == folderKey { indexing = state }
+    }
+
+    /// Pause: stop currently running processing; committed files remain.
+    /// Resume re-runs incrementally; unchanged files are skipped. Currently
+    /// incomplete files are re-extracted; you can't freeze mid-file.
+    func pauseIndexing() {
+        guard let current = indexing, current.phase == .running,
+            let key = displayedIndexingKey
+        else { return }
+
+        cancelFolderRun(key, removeState: false)
+        var state = current
+        state.phase = .paused
+        indexingStates[key] = state
         indexing = state
     }
 
-    func cancelIndexing() {
-        indexTask?.cancel()
-        indexTask = nil
-        if var state = indexing, state.phase == .running {
-            state.phase = .cancelled
-            indexing = state
-        }
+    func resumeIndexing() {
+        guard let current = indexing, current.phase == .paused,
+            let key = displayedIndexingKey,
+            engine != nil || persistentEngine != nil
+        else { return }
+
+        var resumed = current
+        resumed.phase = .running
+        indexingStates[key] = resumed
+        indexing = resumed
+
+        // Preserve done/total. Incremental only (no force); unchanged/problem
+        // skipped; can't freeze mid-file.
+        startIndexTask(folder: current.folder, key: key)
     }
 
+    func cancelIndexing() { pauseIndexing() }
+
     func dismissIndexing() {
-        if indexing?.phase == .running {
-            cancelIndexing()
+        guard let key = displayedIndexingKey else {
+            indexing = nil
+            return
         }
-        indexing = nil
+        if indexingStates[key]?.phase.isRunning == true {
+            pauseIndexing()
+        }
+        cancelFolderRun(key, removeState: true)
+        indexing = displayedIndexingKey.flatMap { indexingStates[$0] }
     }
 
     /// Finder-style Quick Look for selected file. Does not alter selection/open.

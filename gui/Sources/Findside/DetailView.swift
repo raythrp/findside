@@ -214,7 +214,7 @@ struct DetailView: View {
             .disabled(
                 !model.canReindex
                     || model.isReindexing
-                    || model.indexing?.phase.isRunning == true
+                    || model.hasActiveIndexing
             )
         }
 
@@ -262,6 +262,33 @@ struct DetailView: View {
                     .foregroundStyle(.tertiary)
             }
 
+            if model.indexingFolders.count > 1 {
+                Menu {
+                    ForEach(model.indexingFolders) { state in
+                        Button {
+                            model.showIndexing(folderPath: state.folder.path)
+                        } label: {
+                            let status: String = switch state.phase {
+                            case .running: "indexing"
+                            case .paused: "paused"
+                            case .finished: "done"
+                            case .failed: "failed"
+                            case .cancelled: "stopped"
+                            }
+                            Text("\(state.folder.lastPathComponent) · \(status)")
+                        }
+                    }
+                } label: {
+                    Text(
+                        model.activeIndexingCount > 1
+                            ? "\(model.activeIndexingCount) folders indexing"
+                            : "\(model.indexingFolders.count) folders"
+                    )
+                    .font(.caption)
+                }
+                .controlSize(.small)
+            }
+
             if let indexing = model.indexing {
                 ProgressView(value: indexing.phase.isRunning ? indexing.fraction : 1)
                     .progressViewStyle(.linear)
@@ -270,8 +297,14 @@ struct DetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let remaining = indexing.remainingLabel {
+                    Text(remaining).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
                 if indexing.phase.isRunning {
-                    Button("Cancel") { model.cancelIndexing() }.controlSize(.small)
+                    Button("Pause") { model.pauseIndexing() }.controlSize(.small)
+                } else if indexing.phase.isPaused {
+                    Button("Resume") { model.resumeIndexing() }.controlSize(.small)
+                    Button("Dismiss") { model.dismissIndexing() }.controlSize(.small)
                 } else {
                     Button("Dismiss") { model.dismissIndexing() }.controlSize(.small)
                 }

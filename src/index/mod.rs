@@ -450,6 +450,14 @@ mod tests {
         let third = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(third.removed, 1);
         assert_eq!(db.stats().unwrap().files, 1);
+
+        // The same reconciliation a filesystem watcher would trigger: a new
+        // file appears after the last pass and is picked up incrementally.
+        fs::write(folder.join("new.txt"), "gamma").unwrap();
+        let fourth = run(&db, &options, &mut ignore).unwrap();
+        assert_eq!(fourth.indexed, 1);
+        assert_eq!(fourth.unchanged, 1);
+        assert_eq!(db.stats().unwrap().files, 2);
     }
 
     #[test]
@@ -492,6 +500,55 @@ mod tests {
         let second = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(second.removed, 0);
         assert_eq!(db.stats().unwrap().skipped, 1);
+    }
+
+    #[test]
+    fn cancel_stops_after_a_committed_file_and_resume_finishes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(&folder).unwrap();
+        for i in 0..6 {
+            fs::write(folder.join(format!("{i}.txt")), format!("alpha {i}")).unwrap();
+        }
+
+        let db = Db::open_in_memory().unwrap();
+        let options = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
+            skip_problems: false,
+        };
+
+        // Cancel as soon as the third file has been reported. Committed files
+        // remain; the loop stops before extracting the next one.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let mut progress = |event: Progress| {
+            if let Progress::File { done, .. } = event
+                && done >= 3
+            {
+                trigger.store(true, Ordering::Relaxed);
+            }
+        };
+        let first = run_with_cancel(&db, &options, &mut progress, Some(&cancel)).unwrap();
+        assert!(first.cancelled, "run stopped at the cancel flag");
+        assert_eq!(first.indexed, 3);
+        assert_eq!(db.stats().unwrap().indexed, 3);
+
+        // Resume incrementally: the three committed files are unchanged and
+        // the remaining three are extracted.
+        let mut ignore = |_: Progress| {};
+        let second = run(&db, &options, &mut ignore).unwrap();
+        assert!(!second.cancelled);
+        assert_eq!(second.indexed, 3);
+        assert_eq!(second.unchanged, 3);
+        assert_eq!(db.stats().unwrap().indexed, 6);
     }
 
     #[test]

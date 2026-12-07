@@ -264,3 +264,28 @@ confidence is not stored.
 extra permission and no bundled player.
 
 **Cost.** Two playback paths to maintain; the sheet does not share state with an external app.
+
+## ADR-19: Persistent `findside serve` daemon, per-folder cancellation
+
+**Decision.** The GUI keeps one `findside serve` child alive and speaks NDJSON JSON-RPC over
+stdio. `search`, `status`, `indexFolder`, `addFolder`, `cancelIndex`, `removeFolder`, `ping`, and
+`shutdown` share the process. Requests carry numeric ids; indexing replies with `start`,
+`discovered`, `file`, `warning`, `removed`, and `done` events under the same id and finishes with a
+summary `result`. `addFolder` acknowledges immediately and continues in the background. Each
+folder owns a task keyed by its canonical path, so adding or removing one folder never cancels
+another. Pause cancels the request id (not the whole folder) before resuming; a stale pause can
+therefore not kill a newer resume. All connections share a process-wide SQLite write gate: opens,
+file transactions, folder removal, WAL checkpoint, and `VACUUM` serialize, while extraction still
+runs in parallel. If the daemon is unavailable or exits, the GUI falls back to the one-shot CLI.
+
+**Why.** Starting `findside search` for every keystroke was simple but paid process startup on each
+query and made cancellation coarse. A single daemon keeps the SQLite page cache warm, lets status
+and search overlap an indexing run, and gives cancellation a folder granularity. A per-folder key is
+required because onboarding adds several folders at once. The write gate removes
+`database is locked` races during schema creation and `VACUUM` without serializing the expensive
+extraction step.
+
+**Cost.** The daemon is another lifecycle to manage: the GUI must fail hung requests, route events
+by id, and restart after Reset. The protocol is internal, so it can change with the GUI. A crashed
+daemon falls back to one-shot CLI behavior until relaunch. Live filesystem watching remains
+deferred; freshness still comes from incremental reindex on open or explicit Reindex.

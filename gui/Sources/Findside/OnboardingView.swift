@@ -63,8 +63,7 @@ struct OnboardingView: View {
 
     private var folderSelection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Choose folders to index").font(.title2.weight(.semibold))
-            Text("Pick folders; nothing else on disk is touched.").foregroundStyle(.secondary)
+            Text("Pick folders you need to search the file contents.").font(.title2.weight(.semibold))
 
             Button { model.chooseOnboardingFolders() } label: {
                 Label("Choose Folders…", systemImage: "folder.badge.plus")
@@ -116,7 +115,7 @@ struct OnboardingView: View {
     private var timeEstimate: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Time estimate").font(.title2.weight(.semibold))
-            Text("Based on folder sizes, file types, and media duration. A range, not a guarantee.")
+            Text("Based on folder sizes, file types, and media duration.")
                 .foregroundStyle(.secondary)
             Text("Folders").font(.headline)
             ForEach(model.onboardingSelectedFolders, id: \.self) { url in
@@ -130,8 +129,6 @@ struct OnboardingView: View {
                 Text("\(estimate.framesToOcr) frames to OCR · \(estimate.estimatedSegments) segments · \(estimate.audioTracks) audio tracks")
                 Text("Estimated \(estimate.estimatedSecondsMin)–\(estimate.estimatedSecondsMax)s (\(estimate.confidence))").font(.headline)
             }
-            Text("After you start, indexing runs in the background; you can add/remove folders and search.")
-                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -139,7 +136,7 @@ struct OnboardingView: View {
         VStack(spacing: 12) {
             Image(systemName: "checkmark.circle").font(.system(size: 48)).foregroundStyle(.green)
             Text("Ready").font(.title2.weight(.semibold))
-            Text("Start; app is usable while indexing runs in background.").foregroundStyle(.secondary)
+            Text("App is still usable while indexing runs in background.").foregroundStyle(.secondary)
         }
     }
 }

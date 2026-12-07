@@ -4,6 +4,7 @@
 //! index is always consistent with the rows it derives from.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -209,22 +210,47 @@ pub struct Problem {
 
 pub struct Db {
     conn: Connection,
+    /// Shared by every connection in the daemon. SQLite has one writer; taking
+    /// this around whole transactions (and `VACUUM`) turns "database is locked"
+    /// races into short waits instead of failed index runs.
+    write_gate: Option<Arc<Mutex<()>>>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    /// Open a connection that shares a process-wide write gate with other
+    /// connections (used by `findside serve`).
+    pub fn open_shared(path: &Path, gate: Arc<Mutex<()>>) -> Result<Self> {
+        Self::open_inner(path, Some(gate))
+    }
+
+    fn open_inner(path: &Path, write_gate: Option<Arc<Mutex<()>>>) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
-        let conn = Connection::open(path)
-            .with_context(|| format!("could not open index at {}", path.display()))?;
-        Self::init(conn)
+
+        // Opening can create the schema, so it must not race another open.
+        let mut db = {
+            let _guard = write_gate.as_ref().map(|gate| gate.lock().unwrap());
+            let conn = Connection::open(path)
+                .with_context(|| format!("could not open index at {}", path.display()))?;
+            Self::init(conn)?
+        };
+        db.write_gate = write_gate;
+        Ok(db)
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    fn write_guard(&self) -> Option<MutexGuard<'_, ()>> {
+        self.write_gate.as_ref().map(|gate| gate.lock().unwrap())
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -255,7 +281,10 @@ impl Db {
             _ => {}
         }
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            write_gate: None,
+        })
     }
 
     /// Read-only access for the search layer. Writes stay in this module.
@@ -264,6 +293,7 @@ impl Db {
     }
 
     pub fn upsert_folder(&self, path: &str) -> Result<i64> {
+        let _guard = self.write_guard();
         self.conn
             .query_row(
                 "INSERT INTO folders (path, added_at) VALUES (?1, ?2)
@@ -276,6 +306,7 @@ impl Db {
     }
 
     pub fn mark_folder_indexed(&self, folder_id: i64, at: i64) -> Result<()> {
+        let _guard = self.write_guard();
         self.conn.execute(
             "UPDATE folders SET last_indexed_at = ?1 WHERE id = ?2",
             params![at, folder_id],
@@ -325,6 +356,7 @@ impl Db {
         reason: Option<&str>,
     ) -> Result<i64> {
         debug_assert_ne!(status, Status::Indexed);
+        let _guard = self.write_guard();
         let tx = self.conn.unchecked_transaction()?;
         let id = upsert_file(
             &tx,
@@ -361,6 +393,7 @@ impl Db {
         mtime_ns: i64,
         segments: &[Segment],
     ) -> Result<i64> {
+        let _guard = self.write_guard();
         let tx = self.conn.unchecked_transaction()?;
         let id = upsert_file(
             &tx,
@@ -407,6 +440,7 @@ impl Db {
     }
 
     pub fn delete_file(&self, file_id: i64) -> Result<()> {
+        let _guard = self.write_guard();
         self.conn
             .execute("DELETE FROM files WHERE id = ?1", [file_id])?;
         Ok(())
@@ -419,6 +453,7 @@ impl Db {
     /// and a rebuild reconciles. `VACUUM` runs after commit (cannot run inside
     /// a transaction). Unknown folders are a no-op.
     pub fn remove_folder(&self, path: &Path) -> Result<RemovedFolder> {
+        let _guard = self.write_guard();
         let raw = path.to_string_lossy().to_string();
         let canonical = std::fs::canonicalize(path)
             .ok()

@@ -6,6 +6,7 @@ import Foundation
 public enum LaunchArguments {
     public static let subcommands: Set<String> = [
         "pick", "probe", "index", "status", "search",
+        "serve", "estimate", "remove-folder", "reset",
     ]
 
     public static func shouldForward(_ arguments: [String]) -> Bool {

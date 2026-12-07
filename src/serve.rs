@@ -8,6 +8,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -16,18 +17,24 @@ use crate::index::{self, Db, Progress, Status};
 use crate::search;
 
 struct Task {
+    id: Option<i64>,
     cancel: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 type Tasks = Arc<Mutex<HashMap<String, Task>>>;
 
+/// All writers share one handle so a whole NDJSON line can't interleave with
+/// progress from an indexing thread.
+type Output = Arc<Mutex<std::io::Stdout>>;
+
 pub fn run(db_path: &Path) -> Result<()> {
-    let db_path = db_path.to_path_buf(); 
+    let db_path = db_path.to_path_buf();
     let tasks: Tasks = Arc::new(Mutex::new(HashMap::new()));
+    let out: Output = Arc::new(Mutex::new(std::io::stdout()));
+    let db_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -39,7 +46,7 @@ pub fn run(db_path: &Path) -> Result<()> {
             Ok(value) => value,
             Err(err) => {
                 emit(
-                    &mut stdout,
+                    &out,
                     json!({"id": null, "error": format!("invalid JSON: {err}")}),
                 );
                 continue;
@@ -47,6 +54,7 @@ pub fn run(db_path: &Path) -> Result<()> {
         };
 
         let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let numeric_id = request.get("id").and_then(Value::as_i64);
         let method = request
             .get("method")
             .and_then(Value::as_str)
@@ -55,54 +63,95 @@ pub fn run(db_path: &Path) -> Result<()> {
         let params = request.get("params").cloned().unwrap_or(json!({}));
 
         match method.as_str() {
-            "ping" => emit(&mut stdout, json!({"id": id, "result": "pong"})),
+            "ping" => emit(&out, json!({"id": id, "result": "pong"})),
             "shutdown" => {
                 cancel_all(&tasks);
-                emit(&mut stdout, json!({"id": id, "result": "ok"}));
+                emit(&out, json!({"id": id, "result": "ok"}));
                 break;
             }
-            "search" => match do_search(&db_path, &params) {
-                Ok(result) => emit(&mut stdout, json!({"id": id, "result": result})),
-                Err(err) => emit(&mut stdout, json!({"id": id, "error": format!("{err:#}")})),
+            "search" => match do_search(&db_path, &db_gate, &params) {
+                Ok(result) => emit(&out, json!({"id": id, "result": result})),
+                Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
             },
-            "status" => match do_status(&db_path) {
-                Ok(result) => emit(&mut stdout, json!({"id": id, "result": result})),
-                Err(err) => emit(&mut stdout, json!({"id": id, "error": format!("{err:#}")})),
+            "status" => match do_status(&db_path, &db_gate) {
+                Ok(result) => emit(&out, json!({"id": id, "result": result})),
+                Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
             },
             "removeFolder" => {
                 let folder = folder_param(&params);
                 if let Some(folder) = &folder {
                     cancel_folder(&tasks, folder);
                 }
-                match do_remove_folder(&db_path, folder) {
-                    Ok(result) => emit(&mut stdout, json!({"id": id, "result": result})),
-                    Err(err) => emit(&mut stdout, json!({"id": id, "error": format!("{err:#}")})),
+                match do_remove_folder(&db_path, &db_gate, folder.clone()) {
+                    Ok(result) => emit(
+                        &out,
+                        json!({
+                            "id": id,
+                            "result": {
+                                "removed": result.removed,
+                                "files": result.files,
+                                "segments": result.segments,
+                                "folder": folder.as_ref().map(|p| p.display().to_string()),
+                            },
+                        }),
+                    ),
+                    Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
                 }
             }
             "cancelIndex" => {
-                if let Some(folder) = folder_param(&params) {
+                // An id targets exactly one request. A folder targets whatever
+                // request currently owns that folder. The id form avoids a
+                // stale cancellation killing a resume that started after it.
+                if let Some(request_id) = params
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .or_else(|| params.get("requestId").and_then(Value::as_i64))
+                {
+                    cancel_request(&tasks, request_id);
+                } else if let Some(folder) = folder_param(&params) {
                     cancel_folder(&tasks, &folder);
                 }
-                emit(&mut stdout, json!({"id": id, "result": "ok"}));
+                emit(&out, json!({"id": id, "result": "ok"}));
             }
-            "indexFolder" | "addFolder" | "reindexFolder" => {
-                match folder_param(&params) {
-                    Some(folder) => {
-                        // Don't cancel other folders. Replace any existing task for this folder.
-                        cancel_folder(&tasks, &folder);
-                        start_index_folder(
-                            db_path.clone(),
-                            tasks.clone(),
-                            id.clone(),
-                            folder,
-                            &params,
-                        );
-                    }
-                    None => emit(&mut stdout, json!({"id": id, "error": "missing folder"})),
+            "indexFolder" | "reindexFolder" => match folder_param(&params) {
+                Some(folder) => {
+                    // Don't cancel other folders. Replace any existing task for
+                    // this folder only.
+                    cancel_folder(&tasks, &folder);
+                    start_index_folder(
+                        &db_path,
+                        &tasks,
+                        &out,
+                        &db_gate,
+                        numeric_id,
+                        id.clone(),
+                        folder,
+                        &params,
+                    );
                 }
-            }
+                None => emit(&out, json!({"id": id, "error": "missing folder"})),
+            },
+            "addFolder" => match folder_param(&params) {
+                Some(folder) => {
+                    cancel_folder(&tasks, &folder);
+                    start_index_folder(
+                        &db_path,
+                        &tasks,
+                        &out,
+                        &db_gate,
+                        numeric_id,
+                        id.clone(),
+                        folder,
+                        &params,
+                    );
+                    // Adding is fire-and-forget: the caller gets an immediate
+                    // acknowledgement while progress continues with this id.
+                    emit(&out, json!({"id": id, "result": {"started": true}}));
+                }
+                None => emit(&out, json!({"id": id, "error": "missing folder"})),
+            },
             other => emit(
-                &mut stdout,
+                &out,
                 json!({"id": id, "error": format!("unknown method: {other}")}),
             ),
         }
@@ -112,9 +161,19 @@ pub fn run(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn start_index_folder(db_path: PathBuf, tasks: Tasks, id: Value, folder: PathBuf, params: &Value) {
+#[allow(clippy::too_many_arguments)]
+fn start_index_folder(
+    db_path: &Path,
+    tasks: &Tasks,
+    out: &Output,
+    db_gate: &Arc<Mutex<()>>,
+    numeric_id: Option<i64>,
+    id: Value,
+    folder: PathBuf,
+    params: &Value,
+) {
     let cancel = Arc::new(AtomicBool::new(false));
-    let key = folder.to_string_lossy().to_string();
+    let key = folder_key(&folder);
 
     let options = index::Options {
         folder: folder.clone(),
@@ -145,39 +204,66 @@ fn start_index_folder(db_path: PathBuf, tasks: Tasks, id: Value, folder: PathBuf
     };
 
     let cancel_clone = cancel.clone();
+    let out_clone = out.clone();
+    let db_path = db_path.to_path_buf();
+    let db_gate = db_gate.clone();
     let handle = std::thread::spawn(move || {
-        let db = match Db::open(&db_path) {
+        let db = match Db::open_shared(&db_path, db_gate) {
             Ok(db) => db,
             Err(err) => {
-                println!("{}", json!({"id": id, "error": format!("{err:#}")}));
+                emit(&out_clone, json!({"id": id, "error": format!("{err:#}")}));
                 return;
             }
         };
 
-        let emit = |value: Value| {
-            println!("{value}");
-            let _ = std::io::stdout().flush();
-        };
+        emit(
+            &out_clone,
+            json!({
+                "id": id,
+                "event": "start",
+                "data": {
+                    "index": db_path.display().to_string(),
+                    "folder": options.folder.display().to_string(),
+                },
+            }),
+        );
 
         let mut progress = |event: Progress| {
             let (kind, payload) = progress_json(event);
-            emit(json!({"id": id, "event": kind, "data": payload}));
+            emit(
+                &out_clone,
+                json!({"id": id, "event": kind, "data": payload}),
+            );
         };
 
         let result = index::run_with_cancel(&db, &options, &mut progress, Some(&cancel_clone));
         match result {
-            Ok(summary) => emit(json!({
-                "id": id,
-                "result": summary_json(&summary),
-                "cancelled": summary.cancelled,
-            })),
-            Err(err) => emit(json!({"id": id, "error": format!("{err:#}")})),
+            Ok(summary) => {
+                emit(
+                    &out_clone,
+                    json!({
+                        "id": id,
+                        "event": "done",
+                        "data": summary_json(&summary),
+                    }),
+                );
+                emit(
+                    &out_clone,
+                    json!({
+                        "id": id,
+                        "result": summary_json(&summary),
+                        "cancelled": summary.cancelled,
+                    }),
+                );
+            }
+            Err(err) => emit(&out_clone, json!({"id": id, "error": format!("{err:#}")})),
         }
     });
 
     tasks.lock().unwrap().insert(
         key,
         Task {
+            id: numeric_id,
             cancel,
             handle: Some(handle),
         },
@@ -217,8 +303,9 @@ fn summary_json(summary: &index::Summary) -> Value {
     })
 }
 
-fn do_search(db_path: &Path, params: &Value) -> Result<Value> {
-    let db = Db::open(db_path)?;
+fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Value> {
+    let started = Instant::now();
+    let db = Db::open_shared(db_path, gate.clone())?;
     let query_text = params
         .get("query")
         .and_then(Value::as_str)
@@ -253,11 +340,16 @@ fn do_search(db_path: &Path, params: &Value) -> Result<Value> {
         })
         .collect();
 
-    Ok(json!({"query": query_text, "count": results.len(), "elapsed_ms": 0, "results": results}))
+    Ok(json!({
+        "query": query_text,
+        "count": results.len(),
+        "elapsed_ms": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        "results": results,
+    }))
 }
 
-fn do_status(db_path: &Path) -> Result<Value> {
-    let db = Db::open(db_path)?;
+fn do_status(db_path: &Path, gate: &Arc<Mutex<()>>) -> Result<Value> {
+    let db = Db::open_shared(db_path, gate.clone())?;
     let stats = db.stats()?;
     let folders = db.folders()?;
     let problems = db.problems(500)?;
@@ -278,15 +370,16 @@ fn do_status(db_path: &Path) -> Result<Value> {
     }))
 }
 
-fn do_remove_folder(db_path: &Path, folder: Option<PathBuf>) -> Result<Value> {
-    let db = Db::open(db_path)?;
-    let removed = match folder {
-        Some(folder) => db.remove_folder(&folder)?,
-        None => Default::default(),
-    };
-    Ok(json!({
-        "removed": removed.removed, "files": removed.files, "segments": removed.segments,
-    }))
+fn do_remove_folder(
+    db_path: &Path,
+    gate: &Arc<Mutex<()>>,
+    folder: Option<PathBuf>,
+) -> Result<index::db::RemovedFolder> {
+    let db = Db::open_shared(db_path, gate.clone())?;
+    match folder {
+        Some(folder) => db.remove_folder(&folder),
+        None => Ok(Default::default()),
+    }
 }
 
 fn folder_param(params: &Value) -> Option<PathBuf> {
@@ -302,29 +395,58 @@ fn folder_param(params: &Value) -> Option<PathBuf> {
         })
 }
 
+/// Canonical key for task ownership. Indexing canonicalizes the folder, so
+/// cancellation must use the same form even when the GUI passes a symlinked
+/// or non-normalized path.
+fn folder_key(folder: &Path) -> String {
+    std::fs::canonicalize(folder)
+        .unwrap_or_else(|_| folder.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn cancel_request(tasks: &Tasks, id: i64) {
+    let mut tasks = tasks.lock().unwrap();
+    let key = tasks
+        .iter()
+        .find(|(_, task)| task.id == Some(id))
+        .map(|(key, _)| key.clone());
+    if let Some(key) = key
+        && let Some(mut task) = tasks.remove(&key)
+    {
+        stop_task(&mut task);
+    }
+}
+
 fn cancel_folder(tasks: &Tasks, folder: &Path) {
-    let key = folder.to_string_lossy().to_string();
+    let key = folder_key(folder);
     let mut tasks = tasks.lock().unwrap();
     if let Some(mut task) = tasks.remove(&key) {
-        task.cancel.store(true, Ordering::Relaxed);
-        if let Some(handle) = task.handle.take() {
-            let _ = handle.join();
-        }
+        stop_task(&mut task);
+    }
+}
+
+fn stop_task(task: &mut Task) {
+    task.cancel.store(true, Ordering::Relaxed);
+    if let Some(handle) = task.handle.take() {
+        let _ = handle.join();
     }
 }
 
 fn cancel_all(tasks: &Tasks) {
     let mut tasks = tasks.lock().unwrap();
     for (_, mut task) in tasks.drain() {
-        task.cancel.store(true, Ordering::Relaxed);
-        if let Some(handle) = task.handle.take() {
-            let _ = handle.join();
-        }
+        stop_task(&mut task);
     }
 }
 
-fn emit(out: &mut impl Write, value: Value) {
-    let _ = serde_json::to_writer(&mut *out, &value);
-    let _ = out.write_all(b"\n");
-    let _ = out.flush();
+fn emit(out: &Output, value: Value) {
+    let Ok(mut line) = serde_json::to_vec(&value) else {
+        return;
+    };
+    line.push(b'\n');
+    if let Ok(mut stdout) = out.lock() {
+        let _ = stdout.write_all(&line);
+        let _ = stdout.flush();
+    }
 }

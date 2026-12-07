@@ -51,7 +51,7 @@ struct IndexingSheet: View {
     @ViewBuilder
     private func body(for state: IndexingState) -> some View {
         switch state.phase {
-        case .running:
+        case .running, .paused:
             VStack(alignment: .leading, spacing: 8) {
                 ProgressView(value: state.fraction)
                 HStack {
@@ -60,6 +60,7 @@ struct IndexingSheet: View {
                     } else {
                         Text("Scanning folder…")
                     }
+                    if let remaining = state.remainingLabel { Text(remaining) }
                     Spacer()
                 }
                 .font(.caption)
@@ -126,9 +127,9 @@ struct IndexingSheet: View {
     @ViewBuilder
     private func actions(for state: IndexingState) -> some View {
         if state.phase.isRunning {
-            Button("Cancel", role: .cancel) {
-                model.cancelIndexing()
-            }
+            Button("Pause") { model.pauseIndexing() }
+        } else if state.phase.isPaused {
+            Button("Resume") { model.resumeIndexing() }
         } else {
             Button("Done") {
                 model.dismissIndexing()
@@ -158,6 +159,7 @@ struct IndexingSheet: View {
     private func symbol(for phase: IndexingState.Phase) -> String {
         switch phase {
         case .running: "arrow.triangle.2.circlepath"
+        case .paused: "pause.circle"
         case .finished: "checkmark.circle.fill"
         case .failed: "xmark.octagon.fill"
         case .cancelled: "slash.circle"
@@ -167,6 +169,7 @@ struct IndexingSheet: View {
     private func color(for phase: IndexingState.Phase) -> Color {
         switch phase {
         case .running: .accentColor
+        case .paused: .orange
         case .finished: .green
         case .failed: .red
         case .cancelled: .secondary

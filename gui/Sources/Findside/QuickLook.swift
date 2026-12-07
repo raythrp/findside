@@ -8,6 +8,10 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
     static let shared = QuickLookPresenter()
 
     private var items: [NSURL] = []
+    /// Keep the responder inserted at the end of the window's responder chain;
+    /// QLPreviewPanel asks the chain for a QLPreviewPanelController before it
+    /// will show.
+    private var controllers: [ObjectIdentifier: PreviewPanelResponder] = [:]
 
     var isVisible: Bool {
         QLPreviewPanel.shared()?.isVisible ?? false
@@ -25,22 +29,32 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
         guard !urls.isEmpty else { return }
         items = urls.map { $0 as NSURL }
 
+        if let window = NSApp?.keyWindow ?? NSApp?.mainWindow {
+            installController(for: window)
+        }
+
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self
-        panel.reloadData()
         panel.currentPreviewItemIndex = min(max(0, index), items.count - 1)
-
-        // Make sure AppKit can present and refresh the shared panel.
-        NSApp?.activate(ignoringOtherApps: true)
-        panel.orderFrontRegardless()
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFront(nil)
         panel.reloadData()
+
+        NSApp?.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
         panel.updateController()
     }
 
     func hide() {
         QLPreviewPanel.shared()?.orderOut(nil)
+    }
+
+    private func installController(for window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        if controllers[key] != nil { return }
+
+        let responder = PreviewPanelResponder()
+        responder.nextResponder = window.nextResponder
+        window.nextResponder = responder
+        controllers[key] = responder
     }
 
     // MARK: QLPreviewPanelDataSource
@@ -54,62 +68,18 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
     }
 }
 
-/// Transparent native overlay for macOS Force Click / deep click.
-/// Single-click selection and double-click opening are left to `List`.
-struct DeepClickOverlay: NSViewRepresentable {
-    let onDeepClick: () -> Void
-
-    func makeNSView(context: Context) -> DeepClickNSView {
-        let view = DeepClickNSView()
-        view.onDeepClick = onDeepClick
-        return view
+/// QLPreviewPanel only appears when it finds this protocol in the responder
+/// chain. The SwiftUI window has no controller of its own, so we splice one in.
+final class PreviewPanelResponder: NSResponder {
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
     }
 
-    func updateNSView(_ nsView: DeepClickNSView, context: Context) {
-        nsView.onDeepClick = onDeepClick
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = QuickLookPresenter.shared
     }
 
-    func makeCoordinator() -> Void {}
-}
-
-final class DeepClickNSView: NSView {
-    var onDeepClick: (() -> Void)?
-    private var didFire = false
-
-    override var acceptsFirstResponder: Bool { false }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        // macOS trackpad Force Click / deep click.
-        pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        didFire = false
-        // Do not consume; forward so `List` selection still receives this click.
-        nextResponder?.mouseDown(with: event)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        didFire = false
-        nextResponder?.mouseUp(with: event)
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        nextResponder?.mouseDragged(with: event)
-    }
-
-    override func pressureChange(with event: NSEvent) {
-        // Full pressure is the deep-click stage.
-        if event.pressure >= 1.0 && !didFire {
-            didFire = true
-            onDeepClick?()
-        }
-        super.pressureChange(with: event)
-    }
-
-    // Transparent overlay; single clicks are forwarded above.
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(point) ? self : nil
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
     }
 }
