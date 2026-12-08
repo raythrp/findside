@@ -60,7 +60,8 @@ images, and transcribes media. Search only queries the index.
 **Why.** OCR and Speech are far too slow for query latency, and Speech tasks are rate-limited.
 Index-time work also makes results stable and repeatable.
 
-**Cost.** Results are only as fresh as the last index pass. Live file watching is deferred.
+**Cost.** Results are only as fresh as the last index pass. There is no filesystem watcher;
+freshness comes from incremental reindex on app open or an explicit reindex.
 
 ## ADR-6: Video support is native containers only, with frame OCR
 
@@ -287,5 +288,26 @@ extraction step.
 
 **Cost.** The daemon is another lifecycle to manage: the GUI must fail hung requests, route events
 by id, and restart after Reset. The protocol is internal, so it can change with the GUI. A crashed
-daemon falls back to one-shot CLI behavior until relaunch. Live filesystem watching remains
-deferred; freshness still comes from incremental reindex on open or explicit Reindex.
+daemon falls back to one-shot CLI behavior until relaunch. Live filesystem watching is deliberately
+not implemented: the app is expected to be closed between sessions, so a watcher would have nothing
+to observe. Freshness still comes from incremental reindex on open or explicit Reindex.
+
+## ADR-20: Exclusions use a small gitignore subset, applied before the walk
+
+**Decision.** The walk always skips hidden entries and unsupported extensions, then applies
+exclusion globs from built-in project directories, app-wide Settings patterns (or repeated
+`--exclude` flags), and a per-folder `.findsideignore`. Later rules win, so `!pattern` can re-include
+an earlier match. A pattern without `/` matches any path component; a pattern with `/` (or a
+leading `/` anchor) is relative to the folder. `*` and `?` stay within one component and `**` spans
+components. Directories are matched before `WalkDir` descends, so excluded trees are not traversed.
+Excluded rows are pruned on the next clean walk; an unreadable `.findsideignore` is reported as a
+walk error and disables pruning for that pass.
+
+**Why.** Content indexes over real folders otherwise drown in dependency and build output.
+Reusing `.gitignore` habits makes the rules predictable without taking on a full gitignore parser
+or a new dependency. Pruning at the directory level is what keeps `node_modules` cheap.
+
+**Cost.** The syntax is intentionally incomplete: no `[abc]` classes, no nested ignore files, and a
+negated file cannot be rescued if its parent directory was already pruned. Patterns are
+case-insensitive, matching the usual macOS volume. There is no persistent count of excluded files;
+`status` reports the effective rules and each run reports how many entries were skipped.

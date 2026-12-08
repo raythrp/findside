@@ -75,6 +75,7 @@ struct IndexingState: Identifiable {
     var errors = 0
     var placeholders = 0
     var removed = 0
+    var excluded = 0
     var discovered = 0
     var segments = 0
     var chars = 0
@@ -160,6 +161,11 @@ final class AppModel: ObservableObject {
     @Published var hasCompletedOnboarding: Bool
     @Published var showingSettings = false
     @Published var autoIndexOnReopen: Bool
+    /// App-level exclusion globs, in addition to each folder's `.findsideignore`.
+    @Published private(set) var excludePatterns: [String]
+    /// Raw editor text, kept separately so blank lines and comments are not
+    /// collapsed while the user is typing.
+    @Published var excludePatternsText: String
     @Published var onboardingStep = 0
     @Published var onboardingSelectedFolders: [URL] = []
     @Published var onboardingEstimate: OnboardingEstimate?
@@ -167,6 +173,10 @@ final class AppModel: ObservableObject {
 
     static let onboardingCompletedKey = "hasCompletedOnboarding"
     static let autoIndexOnReopenKey = "autoIndexOnReopen"
+    static let excludePatternsKey = "excludePatterns"
+    static let defaultExcludePatterns = [
+        "node_modules/", "target/", "dist/", "DerivedData/", ".git/", ".build/",
+    ]
 
     private(set) var engine: Engine?
     private(set) var persistentEngine: PersistentEngine?
@@ -191,6 +201,9 @@ final class AppModel: ObservableObject {
         let defaults = UserDefaults.standard
         hasCompletedOnboarding = defaults.bool(forKey: Self.onboardingCompletedKey)
         autoIndexOnReopen = defaults.object(forKey: Self.autoIndexOnReopenKey) == nil ? true : defaults.bool(forKey: Self.autoIndexOnReopenKey)
+        let storedPatterns = defaults.stringArray(forKey: Self.excludePatternsKey) ?? []
+        excludePatterns = storedPatterns
+        excludePatternsText = storedPatterns.joined(separator: "\n")
 
         var startupError: String?
         do {
@@ -346,7 +359,10 @@ final class AppModel: ObservableObject {
         isEstimatingOnboarding = true
         defer { isEstimatingOnboarding = false }
         do {
-            onboardingEstimate = try await engine.estimateOnboarding(urls: onboardingSelectedFolders)
+            onboardingEstimate = try await engine.estimateOnboarding(
+                urls: onboardingSelectedFolders,
+                excludePatterns: excludePatterns
+            )
         } catch {
             onboardingEstimate = nil
             alert = AlertState(title: "Could not estimate", message: error.localizedDescription)
@@ -444,11 +460,11 @@ final class AppModel: ObservableObject {
     private func performStatus() async throws -> StatusResponse {
         if let persistentEngine {
             do {
-                return try await persistentEngine.status()
+                return try await persistentEngine.status(excludePatterns: excludePatterns)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 if let engine {
-                    return try await engine.status()
+                    return try await engine.status(excludePatterns: excludePatterns)
                 }
                 throw error
             }
@@ -456,7 +472,7 @@ final class AppModel: ObservableObject {
         guard let engine else {
             throw EngineError(engineError ?? "The findside engine is unavailable.")
         }
-        return try await engine.status()
+        return try await engine.status(excludePatterns: excludePatterns)
     }
 
     func refreshStatus() async {
@@ -491,6 +507,34 @@ final class AppModel: ObservableObject {
     func setAutoIndexOnReopen(_ enabled: Bool) {
         autoIndexOnReopen = enabled
         UserDefaults.standard.set(enabled, forKey: Self.autoIndexOnReopenKey)
+    }
+
+    /// Persist the editor text. Blank lines and `#` comments are ignored when
+    /// matching, but are preserved in the editor. Changes apply on the next
+    /// index pass.
+    func setExcludePatternsText(_ text: String) {
+        excludePatternsText = text
+        let patterns = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        excludePatterns = patterns
+        UserDefaults.standard.set(patterns, forKey: Self.excludePatternsKey)
+    }
+
+    /// Re-scan every folder so newly excluded paths are pruned immediately.
+    func reindexAfterExclusionChange() {
+        guard engine != nil || persistentEngine != nil else { return }
+        guard !hasActiveIndexing else {
+            alert = AlertState(
+                title: "Indexing in progress",
+                message: "Exclusions apply to the next run. Wait for the current indexing pass to finish, then reindex."
+            )
+            return
+        }
+        // An in-flight background pass reads the patterns per folder, so let it
+        // finish rather than cancelling and starting a competing task.
+        guard reindexTask == nil else { return }
+        reindexAllFoldersInBackground()
     }
 
     func reindexAllFoldersInBackground() {
@@ -679,7 +723,8 @@ final class AppModel: ObservableObject {
                 for try await event in await persistentEngine.indexFolder(
                     folder: folder,
                     allowNetwork: false,
-                    skipProblems: skipProblems
+                    skipProblems: skipProblems,
+                    excludePatterns: excludePatterns
                 ) {
                     if Task.isCancelled { throw CancellationError() }
                     onEvent(event)
@@ -701,7 +746,8 @@ final class AppModel: ObservableObject {
         for try await event in engine.index(
             folder: folder,
             allowNetwork: false,
-            skipProblems: skipProblems
+            skipProblems: skipProblems,
+            excludePatterns: excludePatterns
         ) {
             if Task.isCancelled { throw CancellationError() }
             onEvent(event)
@@ -840,6 +886,7 @@ final class AppModel: ObservableObject {
             state.errors = event.errors ?? 0
             state.placeholders = event.placeholders ?? 0
             state.removed = event.removed ?? state.removed
+            state.excluded = event.excluded ?? 0
             state.discovered = event.discovered ?? state.discovered
             state.segments = event.segments ?? 0
             state.chars = event.chars ?? 0

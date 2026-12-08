@@ -43,6 +43,9 @@ enum Command {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        /// Exclude paths matching a glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
     },
     /// Open the native folder picker and print the chosen path.
     Pick,
@@ -76,6 +79,9 @@ enum Command {
         /// Don't re-process files currently listed as problems (skipped/error).
         #[arg(long)]
         skip_problems: bool,
+        /// Exclude paths matching a glob (repeatable). Merged with `.findsideignore`.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
         /// Emit newline-delimited progress events.
         #[arg(long)]
         json: bool,
@@ -97,6 +103,9 @@ enum Command {
         /// Maximum number of problem rows to show.
         #[arg(long, default_value_t = 20, value_name = "N")]
         limit: usize,
+        /// Exclude paths matching a glob (repeatable).
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -148,8 +157,12 @@ fn run() -> Result<()> {
             index::db::reset_index(&db_path)?;
             println!("reset local index at {}", db_path.display());
         }
-        Command::Estimate { folder, json } => {
-            let estimate = index::estimate(&folder)?;
+        Command::Estimate {
+            folder,
+            json,
+            exclude,
+        } => {
+            let estimate = index::estimate(&folder, &exclude)?;
             if json {
                 emit_json(serde_json::json!({
                     "folders": estimate.folders, "files": estimate.files, "bytes": estimate.bytes,
@@ -198,6 +211,7 @@ fn run() -> Result<()> {
             video_frame_interval,
             max_video_frames,
             skip_problems,
+            exclude,
             json,
         } => {
             let folder = match folder {
@@ -213,6 +227,7 @@ fn run() -> Result<()> {
                 video_frame_interval,
                 max_video_frames,
                 skip_problems,
+                exclude_patterns: exclude,
             };
 
             if json {
@@ -234,6 +249,7 @@ fn run() -> Result<()> {
                     "discovered": summary.discovered,
                     "segments": summary.segments,
                     "chars": summary.chars,
+                    "excluded": summary.excluded,
                     "duration_ms": summary.duration.as_millis().min(u64::MAX as u128) as u64,
                 }));
             } else {
@@ -268,8 +284,9 @@ fn run() -> Result<()> {
         Command::Status {
             problems,
             limit,
+            exclude,
             json,
-        } => print_status(&db_path, problems, limit, json)?,
+        } => print_status(&db_path, problems, limit, json, &exclude)?,
         Command::Search {
             query,
             limit,
@@ -488,6 +505,9 @@ fn print_summary(summary: &index::Summary) {
         "indexed {} · unchanged {} · skipped {} · errors {} · removed {}",
         summary.indexed, summary.unchanged, summary.skipped, summary.errors, summary.removed
     );
+    if summary.excluded > 0 {
+        println!("{} paths excluded by rules", summary.excluded);
+    }
     println!(
         "{} files scanned · {} segments · {} chars · {:.1}s",
         summary.discovered,
@@ -503,7 +523,35 @@ fn print_summary(summary: &index::Summary) {
     }
 }
 
-fn print_status(db_path: &Path, show_problems: bool, limit: usize, json: bool) -> Result<()> {
+fn folder_exclusions(
+    folders: &[index::db::FolderInfo],
+    extra: &[String],
+) -> Vec<serde_json::Value> {
+    folders
+        .iter()
+        .map(|folder| {
+            let loaded = index::Excludes::load(Path::new(&folder.path), extra);
+            let known = index::DEFAULT_PATTERNS.len() + extra.len();
+            serde_json::json!({
+                "path": folder.path,
+                "patterns": loaded.patterns,
+                "custom_patterns": loaded.patterns.len().saturating_sub(known),
+                "error": loaded.error.map(|(path, message)| serde_json::json!({
+                    "path": path.display().to_string(),
+                    "message": message,
+                })),
+            })
+        })
+        .collect()
+}
+
+fn print_status(
+    db_path: &Path,
+    show_problems: bool,
+    limit: usize,
+    json: bool,
+    exclude: &[String],
+) -> Result<()> {
     if show_problems && limit == 0 {
         bail!("--limit must be at least 1");
     }
@@ -549,6 +597,9 @@ fn print_status(db_path: &Path, show_problems: bool, limit: usize, json: bool) -
             "index": db_path.display().to_string(),
             "exists": true,
             "size_bytes": size,
+            "default_exclude_patterns": index::DEFAULT_PATTERNS,
+            "exclude_patterns": exclude,
+            "folder_exclusions": folder_exclusions(&folders, exclude),
             "folders": folders.iter().map(|folder| serde_json::json!({
                 "path": folder.path.as_str(),
                 "files": folder.files,
@@ -577,14 +628,24 @@ fn print_status(db_path: &Path, show_problems: bool, limit: usize, json: bool) -
     );
     println!("segments: {}", stats.segments);
 
+    let mut patterns: Vec<&str> = index::DEFAULT_PATTERNS.to_vec();
+    patterns.extend(exclude.iter().map(String::as_str));
+    println!("exclusions: {}", patterns.join(", "));
+
     for folder in folders {
         let last = if folder.last_indexed_at.is_some() {
             "indexed"
         } else {
             "never"
         };
+        let ignore = Path::new(&folder.path).join(".findsideignore");
+        let ignore_note = if ignore.is_file() {
+            ", .findsideignore"
+        } else {
+            ""
+        };
         println!(
-            "  {} — {} files, last run: {last}",
+            "  {} — {} files, last run: {last}{ignore_note}",
             folder.path, folder.files
         );
     }

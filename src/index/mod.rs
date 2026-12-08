@@ -1,7 +1,10 @@
 //! Indexing orchestration: walk a folder, extract each file, write the index.
 
 pub mod db;
+mod ignore;
 mod scan;
+
+pub use ignore::{DEFAULT_PATTERNS, Excludes};
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -33,6 +36,8 @@ pub struct Options {
     pub max_video_frames: usize,
     /// Don't re-process files currently listed as problems (skipped/error).
     pub skip_problems: bool,
+    /// App-level exclusion globs, applied before `.findsideignore`.
+    pub exclude_patterns: Vec<String>,
 }
 
 #[derive(Default)]
@@ -46,6 +51,8 @@ pub struct Summary {
     pub removed: usize,
     pub segments: usize,
     pub chars: usize,
+    /// Paths skipped by the exclusion rules (directories count as one).
+    pub excluded: usize,
     pub duration: Duration,
     pub cancelled: bool,
 }
@@ -101,7 +108,7 @@ pub struct Estimate {
 }
 
 /// Pre-scan selected folders and estimate indexing time without extracting content.
-pub fn estimate(folders: &[PathBuf]) -> Result<Estimate> {
+pub fn estimate(folders: &[PathBuf], exclude_patterns: &[String]) -> Result<Estimate> {
     let mut out = Estimate {
         folders: folders.len(),
         ..Default::default()
@@ -111,7 +118,8 @@ pub fn estimate(folders: &[PathBuf]) -> Result<Estimate> {
 
     for folder in folders {
         let root = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
-        let scan = scan::collect(&root);
+        let loaded = Excludes::load(&root, exclude_patterns);
+        let scan = scan::collect(&root, &loaded.excludes);
 
         out.skipped_problems += scan.errors.len() + scan.placeholders.len();
 
@@ -210,7 +218,13 @@ pub fn run_with_cancel(
         .to_string();
 
     let folder_id = db.upsert_folder(&folder_path)?;
-    let scan = scan::collect(&folder);
+    let loaded = Excludes::load(&folder, &options.exclude_patterns);
+    let mut scan = scan::collect(&folder, &loaded.excludes);
+    if let Some((path, message)) = loaded.error {
+        // Surface an unreadable ignore file, and let the clean-walk guard
+        // below disable pruning so a partial walk cannot look like deletion.
+        scan.errors.push((path, message));
+    }
 
     for (path, message) in &scan.errors {
         progress(Progress::Error {
@@ -226,6 +240,7 @@ pub fn run_with_cancel(
     let mut seen = HashSet::with_capacity(total);
     let mut summary = Summary {
         errors: scan.errors.len(),
+        excluded: scan.excluded,
         ..Summary::default()
     };
 
@@ -433,6 +448,7 @@ mod tests {
             video_frame_interval: 2.0,
             max_video_frames: 600,
             skip_problems: false,
+            exclude_patterns: Vec::new(),
         };
         let mut ignore = |_: Progress| {};
 
@@ -461,6 +477,53 @@ mod tests {
     }
 
     #[test]
+    fn exclusions_prune_previously_indexed_rows() {
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(folder.join("logs")).unwrap();
+        fs::write(folder.join("keep.txt"), "alpha").unwrap();
+        fs::write(folder.join("old.log"), "beta").unwrap();
+        fs::write(folder.join("logs/nested.log"), "gamma").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let base = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
+            skip_problems: false,
+            exclude_patterns: Vec::new(),
+        };
+        let mut ignore = |_: Progress| {};
+
+        let first = run(&db, &base, &mut ignore).unwrap();
+        assert_eq!(first.indexed, 3);
+
+        // A per-folder ignore file applies on the next pass. Excluded rows are
+        // no longer discovered, so the clean-walk prune removes them.
+        fs::write(folder.join(".findsideignore"), "*.log\n").unwrap();
+        let second = run(&db, &base, &mut ignore).unwrap();
+        assert_eq!(second.indexed, 0);
+        assert_eq!(second.unchanged, 1);
+        assert_eq!(second.removed, 2);
+        assert!(second.excluded >= 2, "excluded: {}", second.excluded);
+        assert_eq!(db.stats().unwrap().files, 1);
+
+        // App-level patterns behave the same as ignore-file rules.
+        fs::write(folder.join("draft.tmp"), "delta").unwrap();
+        let with_app = Options {
+            exclude_patterns: vec!["*.tmp".to_string()],
+            ..base
+        };
+        let third = run(&db, &with_app, &mut ignore).unwrap();
+        assert_eq!(third.indexed, 0);
+        assert!(third.excluded >= 1);
+        assert_eq!(db.stats().unwrap().files, 1);
+    }
+
+    #[test]
     fn run_records_icloud_stubs_as_skipped() {
         let temp = TempDir::new();
         let folder = temp.0.join("documents");
@@ -477,6 +540,7 @@ mod tests {
             video_frame_interval: 2.0,
             max_video_frames: 600,
             skip_problems: false,
+            exclude_patterns: Vec::new(),
         };
         let mut ignore = |_: Progress| {};
 
@@ -523,6 +587,7 @@ mod tests {
             video_frame_interval: 2.0,
             max_video_frames: 600,
             skip_problems: false,
+            exclude_patterns: Vec::new(),
         };
 
         // Cancel as soon as the third file has been reported. Committed files
@@ -571,6 +636,7 @@ mod tests {
             video_frame_interval: 2.0,
             max_video_frames: 600,
             skip_problems: false,
+            exclude_patterns: Vec::new(),
         };
         let mut ignore = |_: Progress| {};
 

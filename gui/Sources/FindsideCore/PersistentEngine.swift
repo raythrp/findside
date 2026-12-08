@@ -96,8 +96,11 @@ public actor PersistentEngine {
         return try JSONDecoder().decode(SearchResponse.self, from: data)
     }
 
-    public func status() async throws -> StatusResponse {
-        let data = try await request(method: "status")
+    public func status(excludePatterns: [String] = []) async throws -> StatusResponse {
+        let data = try await request(
+            method: "status",
+            params: ["excludePatterns": excludePatterns]
+        )
         return try JSONDecoder().decode(StatusResponse.self, from: data)
     }
 
@@ -111,7 +114,8 @@ public actor PersistentEngine {
     public func addFolder(
         url: URL,
         allowNetwork: Bool = false,
-        skipProblems: Bool = true
+        skipProblems: Bool = true,
+        excludePatterns: [String] = []
     ) async throws {
         _ = try await request(
             method: "addFolder",
@@ -119,6 +123,7 @@ public actor PersistentEngine {
                 "folder": url.path,
                 "allowNetwork": allowNetwork,
                 "skipProblems": skipProblems,
+                "excludePatterns": excludePatterns,
             ]
         )
     }
@@ -190,7 +195,8 @@ public actor PersistentEngine {
         folder: URL,
         allowNetwork: Bool = false,
         skipProblems: Bool = false,
-        force: Bool = false
+        force: Bool = false,
+        excludePatterns: [String] = []
     ) -> AsyncThrowingStream<IndexEvent, Error> {
         // Allocate before returning so cancellation can target this request
         // even if it happens before the stream starts.
@@ -215,6 +221,7 @@ public actor PersistentEngine {
                     allowNetwork: allowNetwork,
                     skipProblems: skipProblems,
                     force: force,
+                    excludePatterns: excludePatterns,
                     continuation: continuation
                 )
             }
@@ -227,6 +234,7 @@ public actor PersistentEngine {
         allowNetwork: Bool,
         skipProblems: Bool,
         force: Bool,
+        excludePatterns: [String],
         continuation: AsyncThrowingStream<IndexEvent, Error>.Continuation
     ) async {
         guard !stopped else {
@@ -246,6 +254,7 @@ public actor PersistentEngine {
             "allowNetwork": allowNetwork,
             "skipProblems": skipProblems,
             "force": force,
+            "excludePatterns": excludePatterns,
         ]
         do {
             try write(id: id, method: "indexFolder", params: params)

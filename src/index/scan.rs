@@ -7,6 +7,8 @@ use walkdir::WalkDir;
 
 use crate::extract::{self, Kind};
 
+use super::Excludes;
+
 pub struct Candidate {
     pub absolute: PathBuf,
     pub relative: PathBuf,
@@ -30,24 +32,40 @@ pub struct Scan {
     pub files: Vec<Candidate>,
     pub placeholders: Vec<Placeholder>,
     pub errors: Vec<(PathBuf, String)>,
+    /// Entries skipped by exclusion rules. A pruned directory counts as one.
+    pub excluded: usize,
 }
 
-/// Collect supported files under `root`, skipping hidden entries.
+/// Collect supported files under `root`, skipping hidden and excluded entries.
 ///
 /// Hidden files and directories are excluded so metadata like `.git` and
 /// `.DS_Store` do not dominate the index. Symlinks are not followed. iCloud
 /// placeholders are the one exception: they are reported as skipped files so
-/// the user can see why content is missing.
-pub fn collect(root: &Path) -> Scan {
+/// the user can see why content is missing. Excluded directories are pruned
+/// before walking inside them, so `node_modules` stays cheap to skip.
+pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
     let mut files = Vec::new();
     let mut placeholders = Vec::new();
     let mut errors = Vec::new();
+    let mut excluded = 0;
 
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            entry.depth() == 0 || !is_hidden(entry.path()) || is_icloud_placeholder(entry.path())
+            if entry.depth() == 0 {
+                return true;
+            }
+            let hidden = is_hidden(entry.path());
+            if hidden && !is_icloud_placeholder(entry.path()) {
+                return false;
+            }
+            let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+            if excludes.is_excluded(relative, entry.file_type().is_dir()) {
+                excluded += 1;
+                return false;
+            }
+            true
         });
 
     for entry in walker {
@@ -120,6 +138,7 @@ pub fn collect(root: &Path) -> Scan {
         files,
         placeholders,
         errors,
+        excluded,
     }
 }
 
@@ -206,7 +225,7 @@ mod tests {
         fs::write(root.join(".report.pdf.icloud"), "stub").unwrap();
         fs::write(root.join("notes.xyz"), "unsupported").unwrap();
 
-        let scan = collect(&root);
+        let scan = collect(&root, &Excludes::load(&root, &[]).excludes);
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].relative, Path::new("visible.txt"));
         assert_eq!(scan.placeholders.len(), 1);
@@ -216,6 +235,38 @@ mod tests {
             Path::new(".report.pdf.icloud")
         );
         assert!(scan.errors.is_empty());
+    }
+
+    #[test]
+    fn exclusions_prune_project_directories_and_ignore_files() {
+        let temp = TempDir::new();
+        let root = temp.0.join("project");
+        for dir in [
+            "node_modules/pkg",
+            "target/debug",
+            "dist",
+            "DerivedData",
+            ".build",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("artifact.txt"), "ignored").unwrap();
+        }
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::write(root.join("private/secret.txt"), "ignored").unwrap();
+        fs::write(root.join("keep.txt"), "hello").unwrap();
+        fs::write(root.join("notes.tmp"), "ignored").unwrap();
+        fs::write(root.join(".findsideignore"), "*.tmp\nprivate/\n").unwrap();
+
+        let scan = collect(&root, &Excludes::load(&root, &[]).excludes);
+
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].relative, Path::new("keep.txt"));
+        assert!(scan.errors.is_empty());
+        assert!(
+            scan.excluded >= 6,
+            "pruned directories and files are counted: {}",
+            scan.excluded
+        );
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub fn run(db_path: &Path) -> Result<()> {
                 Ok(result) => emit(&out, json!({"id": id, "result": result})),
                 Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
             },
-            "status" => match do_status(&db_path, &db_gate) {
+            "status" => match do_status(&db_path, &db_gate, &params) {
                 Ok(result) => emit(&out, json!({"id": id, "result": result})),
                 Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
             },
@@ -201,6 +201,17 @@ fn start_index_folder(
             .get("skipProblems")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        exclude_patterns: params
+            .get("excludePatterns")
+            .and_then(Value::as_array)
+            .map(|patterns| {
+                patterns
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
 
     let cancel_clone = cancel.clone();
@@ -298,6 +309,7 @@ fn summary_json(summary: &index::Summary) -> Value {
         "discovered": summary.discovered,
         "segments": summary.segments,
         "chars": summary.chars,
+        "excluded": summary.excluded,
         "duration_ms": summary.duration.as_millis().min(u64::MAX as u128) as u64,
         "cancelled": summary.cancelled,
     })
@@ -348,15 +360,45 @@ fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
     }))
 }
 
-fn do_status(db_path: &Path, gate: &Arc<Mutex<()>>) -> Result<Value> {
+fn do_status(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Value> {
     let db = Db::open_shared(db_path, gate.clone())?;
     let stats = db.stats()?;
     let folders = db.folders()?;
     let problems = db.problems(500)?;
+    let extra: Vec<String> = params
+        .get("excludePatterns")
+        .and_then(Value::as_array)
+        .map(|patterns| {
+            patterns
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let folder_exclusions: Vec<Value> = folders
+        .iter()
+        .map(|folder| {
+            let loaded = index::Excludes::load(Path::new(&folder.path), &extra);
+            let known = index::DEFAULT_PATTERNS.len() + extra.len();
+            json!({
+                "path": folder.path,
+                "patterns": loaded.patterns,
+                "custom_patterns": loaded.patterns.len().saturating_sub(known),
+                "error": loaded.error.map(|(path, message)| json!({
+                    "path": path.display().to_string(),
+                    "message": message,
+                })),
+            })
+        })
+        .collect();
     Ok(json!({
         "index": db_path.display().to_string(),
         "exists": true,
         "size_bytes": std::fs::metadata(db_path).ok().map(|m| m.len()),
+        "default_exclude_patterns": index::DEFAULT_PATTERNS,
+        "exclude_patterns": extra,
+        "folder_exclusions": folder_exclusions,
         "folders": folders.iter().map(|f| json!({
             "path": f.path, "files": f.files, "last_indexed_at": f.last_indexed_at,
         })).collect::<Vec<_>>(),

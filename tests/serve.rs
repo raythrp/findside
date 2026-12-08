@@ -295,6 +295,49 @@ fn cancel_is_per_folder_and_other_folders_keep_indexing() {
 }
 
 #[test]
+fn exclusions_apply_to_index_and_status() {
+    let temp = TempDir::new("exclusions");
+    let folder = temp.path().join("documents");
+    fs::create_dir_all(folder.join("node_modules/pkg")).unwrap();
+    write_text(&folder, "keep.txt", "alpha keep");
+    write_text(&folder, "skip.log", "alpha log");
+    write_text(&folder, "node_modules/pkg/dep.txt", "alpha dependency");
+
+    let mut daemon = Daemon::start(&temp.path().join("index.sqlite"));
+    let id = daemon.request(
+        "indexFolder",
+        json!({
+            "folder": folder,
+            "allowNetwork": false,
+            "skipProblems": false,
+            "excludePatterns": ["*.log"],
+        }),
+    );
+    let (_, result) = daemon.wait(id);
+    assert_eq!(result["result"]["indexed"], 1, "result: {result}");
+    assert!(
+        result["result"]["excluded"].as_u64().unwrap() >= 2,
+        "result: {result}"
+    );
+
+    let id = daemon.request(
+        "search",
+        json!({"query": "alpha", "limit": 20, "prefixLast": true}),
+    );
+    let (_, search) = daemon.wait(id);
+    assert_eq!(search["result"]["count"], 1, "search: {search}");
+
+    let id = daemon.request("status", json!({"excludePatterns": ["*.log"]}));
+    let (_, status) = daemon.wait(id);
+    let patterns = status["result"]["folder_exclusions"][0]["patterns"]
+        .as_array()
+        .unwrap();
+    assert!(patterns.iter().any(|pattern| pattern == "*.log"));
+    assert!(patterns.iter().any(|pattern| pattern == "node_modules/"));
+    assert_eq!(status["result"]["exclude_patterns"][0], "*.log");
+}
+
+#[test]
 fn add_folder_acknowledges_immediately_and_finishes_in_background() {
     let temp = TempDir::new("add");
     let folder = temp.path().join("documents");

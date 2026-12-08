@@ -67,16 +67,24 @@ already finds `Scream for Lulu`; the CLI exposes the same mode as `--prefix-last
 result to open it; ⌘↩ opens the selection and ⇧⌘R reveals it in Finder. Indexing runs in the
 background with progress and cancellation, and the Problems sheet mirrors `status --problems`.
 
-The app is the bundle's main executable and starts `Contents/MacOS/findside` as a child process
-for each search or index run. There is no FFI and no second extraction path. Launch arguments that
-name a CLI command are forwarded, so `open -a dist/Findside.app --args probe …` still exercises the
-CLI and its TCC attribution. Set `FINDSIDE_DB` to point the app at a throwaway index.
+The app is the bundle's main executable and starts one persistent
+`Contents/MacOS/findside serve` child for search, status, and indexing. There is no FFI and no
+second extraction path. Launch arguments that name a CLI command are forwarded, so
+`open -a dist/Findside.app --args probe …` still exercises the CLI and its TCC attribution. Set
+`FINDSIDE_DB` to point the app at a throwaway index.
 
 The index is incremental: a file whose size and modification time are unchanged is not re-read.
-Hidden files and directories are ignored, as are extensions the extractors do not support. Files
-that disappear are removed from the index, but only when the whole folder walk completed without
-errors — an unreadable directory never looks like a mass deletion. `index --force` re-extracts
-everything.
+Hidden files and directories are ignored, as are extensions the extractors do not support. The
+default exclusions also prune common project trees (`node_modules`, `target`, `dist`, `DerivedData`,
+`.git`, `.build`); each folder may add globs in a `.findsideignore` file at its root, and the app's
+Settings page adds app-wide patterns. Excluded paths are pruned from the index on the next reindex.
+Files that disappear are removed from the index, but only when the whole folder walk completed
+without errors — an unreadable directory (or ignore file) never looks like a mass deletion.
+`index --force` re-extracts everything.
+
+There is no filesystem watcher: the index is a snapshot from the last pass. Freshness comes from
+the incremental reindex when the app reopens (on by default), the manual **Reindex** button, or
+`findside index`.
 
 Use `--db PATH` on any command to point at a different database, which is how tests and throwaway
 indexes stay away from the real one in Application Support.
@@ -121,6 +129,7 @@ make gui     # release SwiftUI app, without bundling
 findside index                      # opens the native folder picker
 findside index --folder ~/Documents # no picker, useful for scripts
 findside index --force              # ignore size/mtime and re-extract
+findside index --exclude '*.log' --exclude node_modules/
 findside status                     # folders, file counts, index size
 findside status --problems          # skipped and failed files, with reasons
 
@@ -136,6 +145,22 @@ findside search "invoice" --open                      # best hit in its app
 findside index --json               # newline-delimited progress events
 findside status --json --problems   # machine-readable stats and problems
 ```
+
+### Exclusions
+
+The walk always skips hidden entries and unsupported extensions. On top of that, findside applies
+globs from three sources, later rules winning:
+
+1. built-in directories: `node_modules/`, `target/`, `dist/`, `DerivedData/`, `.git/`, `.build/`;
+2. app-wide patterns from Settings, or repeated `--exclude GLOB` flags;
+3. `<folder>/.findsideignore`, one pattern per line.
+
+The syntax is a small subset of `.gitignore`: `#` comments, a leading `!` to re-include, a leading
+`/` to anchor at the folder root, a trailing `/` for directories, `*` and `?` within one name, and
+`**` across folders. A pattern without `/` matches any depth (`*.log`, `node_modules`). A directory
+match prunes the walk, so excluded trees cost nothing to skip. On the next index pass, rows for
+paths that are no longer discovered are pruned; `status --json` reports the effective patterns per
+folder.
 
 ### Search syntax
 

@@ -70,8 +70,10 @@ public struct Engine: Sendable {
         }
     }
 
-    public func status() async throws -> StatusResponse {
-        let result = try await run(["status", "--json", "--problems", "--limit", "500"])
+    public func status(excludePatterns: [String] = []) async throws -> StatusResponse {
+        var arguments = ["status", "--json", "--problems", "--limit", "500"]
+        arguments += excludeArguments(excludePatterns)
+        let result = try await run(arguments)
         try ensureSuccess(result)
         guard !result.stdout.isEmpty else {
             throw EngineError("The engine returned no index status.")
@@ -90,10 +92,14 @@ public struct Engine: Sendable {
     }
 
     /// Pre-scan selected folders for an onboarding time estimate.
-    public func estimateOnboarding(urls: [URL]) async throws -> OnboardingEstimate {
+    public func estimateOnboarding(
+        urls: [URL],
+        excludePatterns: [String] = []
+    ) async throws -> OnboardingEstimate {
         guard !urls.isEmpty else { throw EngineError("No folders selected.") }
         var arguments = ["estimate", "--json"]
         for url in urls { arguments += ["--folder", url.path] }
+        arguments += excludeArguments(excludePatterns)
         let result = try await run(arguments)
         try ensureSuccess(result)
         return try JSONDecoder().decode(OnboardingEstimate.self, from: result.stdout)
@@ -116,7 +122,8 @@ public struct Engine: Sendable {
     public func index(
         folder: URL,
         allowNetwork: Bool,
-        skipProblems: Bool = false
+        skipProblems: Bool = false,
+        excludePatterns: [String] = []
     ) -> AsyncThrowingStream<IndexEvent, Error> {
         let cliURL = self.cliURL
         let global = globalArguments
@@ -127,6 +134,7 @@ public struct Engine: Sendable {
         if skipProblems {
             arguments.append("--skip-problems")
         }
+        arguments += excludeArguments(excludePatterns)
 
         return AsyncThrowingStream { continuation in
             let process = Process()
@@ -181,6 +189,10 @@ public struct Engine: Sendable {
                 stderrTask.cancel()
             }
         }
+    }
+
+    private func excludeArguments(_ patterns: [String]) -> [String] {
+        patterns.flatMap { ["--exclude", $0] }
     }
 
     private var globalArguments: [String] {

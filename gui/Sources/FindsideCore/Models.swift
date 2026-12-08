@@ -173,6 +173,7 @@ public struct IndexEvent: Decodable, Sendable {
     public let errors: Int?
     public let removed: Int?
     public let discovered: Int?
+    public let excluded: Int?
     public let segments: Int?
     public let chars: Int?
     public let durationMs: Int?
@@ -193,6 +194,7 @@ public struct IndexEvent: Decodable, Sendable {
         case errors
         case removed
         case discovered
+        case excluded
         case segments
         case chars
         case durationMs = "duration_ms"
@@ -206,6 +208,7 @@ public struct IndexSummary: Sendable {
     public let errors: Int
     public let removed: Int
     public let discovered: Int
+    public let excluded: Int
     public let segments: Int
     public let chars: Int
     public let durationMs: Int
@@ -217,6 +220,7 @@ public struct IndexSummary: Sendable {
         errors = event.errors ?? 0
         removed = event.removed ?? 0
         discovered = event.discovered ?? 0
+        excluded = event.excluded ?? 0
         segments = event.segments ?? 0
         chars = event.chars ?? 0
         durationMs = event.durationMs ?? 0

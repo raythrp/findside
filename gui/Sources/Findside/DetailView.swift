@@ -300,6 +300,11 @@ struct DetailView: View {
                 if let remaining = indexing.remainingLabel {
                     Text(remaining).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
+                if indexing.excluded > 0, !indexing.phase.isRunning {
+                    Text("· \(indexing.excluded) excluded")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
                 if indexing.phase.isRunning {
                     Button("Pause") { model.pauseIndexing() }.controlSize(.small)
                 } else if indexing.phase.isPaused {
