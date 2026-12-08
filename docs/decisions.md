@@ -525,3 +525,13 @@ existing actions.
   Quick Look tests + full FindsideCore + Findside app test targets.
 - **Release verification:** `make check`, `make test-samples`, `make bundle`, ad-hoc signing
   `codesign --verify --deep --strict`, launch smoke + no orphan `FindsideApp` / `findside serve`.
+
+
+### Problems menu placement
+
+The **Problems (N)** action has moved out of the sidebar footer into **Help → Problems (N)** in the
+macOS menu bar. `N = model.problemCount`; action = `model.showProblems()`. It remains visible when
+no problems exist and opens the same **Problems** sheet; `ProblemsSheet` shows **No problems** and
+offers Refresh. Sidebar status + indexing summaries remain in the footer. Existing sheet retry,
+scope, filtering, cancellation + problem behavior is unchanged. `CommandGroup(after: .help)` adds
+without removing system Help items.

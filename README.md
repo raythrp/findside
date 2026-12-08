@@ -71,7 +71,8 @@ globally, and ⇧⌘R reveals it in Finder. **Quick Look**, **Open Page**, **Ope
 **Open in Default App** are also available from result menus. OS-global **⇧⌘Space** uses macOS
 global event monitoring; macOS may require user-granted Accessibility / keyboard-monitoring
 permission, while in-app **⇧⌘Space**, **⌘F**, and Quick Look need no extra permission. Indexing runs
-in the background with progress and cancellation, and the Problems sheet mirrors `status --problems`.
+in the background with progress and cancellation, and **Help → Problems (N)** opens the Problems
+sheet, which mirrors `status --problems`.
 
 The app is the bundle's main executable and starts one persistent
 `Contents/MacOS/findside serve` child for search, status, and indexing. There is no FFI and no

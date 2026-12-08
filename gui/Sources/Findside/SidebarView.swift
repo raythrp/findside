@@ -84,20 +84,6 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if model.problemCount > 0 {
-                Button {
-                    model.showProblems()
-                } label: {
-                    Label(
-                        "Problems (\(model.problemCount.formatted()))",
-                        systemImage: "exclamationmark.triangle"
-                    )
-                    .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.orange)
-            }
-
         }
         .padding(12)
         .background(.bar)

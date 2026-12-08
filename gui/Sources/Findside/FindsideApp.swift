@@ -79,6 +79,17 @@ struct FindsideApp: App {
                 }
                 .disabled(model.kindFilter == .all && model.folderFilter == nil)
             }
+
+            CommandGroup(after: .help) {
+                Button {
+                    model.showProblems()
+                } label: {
+                    Label(
+                        "Problems (\(model.problemCount.formatted()))",
+                        systemImage: "exclamationmark.triangle"
+                    )
+                }
+            }
         }
     }
 }
