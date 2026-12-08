@@ -36,14 +36,25 @@ struct FindsideApp: App {
             }
 
             CommandMenu("Find") {
+                Button("Focus Search") {
+                    model.focusSearch()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
                 Button("Open Selected") {
                     model.openSelected()
                 }
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(model.selectedHit == nil)
 
-                Button("Play Selected") {
-                    model.playSelected()
+                Button("Open Page") {
+                    model.openPageSelected()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(model.selectedHit.map { model.canOpenPage($0) } != true)
+
+                Button("Open at Timestamp") {
+                    model.openAtTimestampSelected()
                 }
                 .keyboardShortcut(.return, modifiers: [.command, .shift])
                 .disabled(model.selectedHit?.isTimedMedia != true)

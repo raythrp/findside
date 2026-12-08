@@ -21,5 +21,10 @@ let package = Package(
             dependencies: ["FindsideCore"],
             path: "Tests/FindsideCoreTests"
         ),
+        .testTarget(
+            name: "FindsideTests",
+            dependencies: ["Findside", "FindsideCore"],
+            path: "Tests/FindsideTests"
+        ),
     ]
 )

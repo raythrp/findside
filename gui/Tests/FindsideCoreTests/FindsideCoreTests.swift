@@ -146,3 +146,30 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(summary.durationMs, 42)
     }
 }
+
+final class SourceLocationTests: XCTestCase {
+    func testParsesRenderedAndApproximatePageNumbers() throws {
+        XCTAssertEqual(SourceLocation.pageNumber(from: "page 314"), 314)
+        XCTAssertEqual(SourceLocation.pageNumber(from: "PAGE 3"), 3)
+        XCTAssertEqual(SourceLocation.pageNumber(from: "page 161 (approx.)"), 161)
+        XCTAssertEqual(SourceLocation.pageNumber(from: "page 12   (approx.)"), 12)
+    }
+
+    func testRejectsNonPageOrInvalidLocations() throws {
+        XCTAssertNil(SourceLocation.pageNumber(from: nil))
+        XCTAssertNil(SourceLocation.pageNumber(from: ""))
+        XCTAssertNil(SourceLocation.pageNumber(from: "page 0"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "page -1"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "page 1.5"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "page 1 foo"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "embedded image 1"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "slide 1"))
+        XCTAssertNil(SourceLocation.pageNumber(from: "Sheet1, row 2"))
+    }
+
+    func testParsesSlideNumber() throws {
+        XCTAssertEqual(SourceLocation.slideNumber(from: "slide 4"), 4)
+        XCTAssertNil(SourceLocation.slideNumber(from: "slide 0"))
+        XCTAssertNil(SourceLocation.slideNumber(from: "page 4"))
+    }
+}

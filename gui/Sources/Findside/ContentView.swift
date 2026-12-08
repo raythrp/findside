@@ -20,6 +20,12 @@ struct ContentView: View {
             OnboardingView(model: model)
                 .interactiveDismissDisabled()
         }
+        .onAppear {
+            GlobalShortcutController.shared.start { model.focusSearch() }
+        }
+        .onDisappear {
+            GlobalShortcutController.shared.stop()
+        }
         .onKeyPress(.space) {
             guard model.player == nil, model.pendingFolderRemoval == nil else { return .ignored }
             model.toggleQuickLook()

@@ -126,6 +126,13 @@ struct AlertState: Identifiable {
     let message: String
 }
 
+struct DocumentPageState: Identifiable {
+    let id = UUID()
+    let url: URL
+    let title: String
+    let pageNumber: Int
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var query = "" {
@@ -143,6 +150,8 @@ final class AppModel: ObservableObject {
 
     @Published var selection: SearchHit.ID?
     @Published var player: PlayerState?
+    @Published var pageSheet: DocumentPageState?
+    @Published var searchFocusRequest = 0
     @Published var showingProblems = false
     /// The folder currently shown in the indexing progress UI. Other folders
     /// can keep indexing in the background.
@@ -1094,7 +1103,56 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Open a result in the in-app AVKit player, seeking near the hit.
+    /// Whether a matching rendered/native page can be opened in Findside.
+    func canOpenPage(_ hit: SearchHit) -> Bool {
+        hit.kind == "pdf" && SourceLocation.pageNumber(from: hit.sourceLocation) != nil
+    }
+
+    /// Open a PDF at matching `page N` in Findside's native PDFKit viewer.
+    func openPage(_ hit: SearchHit) {
+        guard canOpenPage(hit),
+              let pageNumber = SourceLocation.pageNumber(from: hit.sourceLocation)
+        else { return }
+        let url = URL(fileURLWithPath: hit.path)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alert = AlertState(
+                title: "File not found",
+                message: "\(hit.path) has moved or been deleted since it was indexed."
+            )
+            return
+        }
+        pageSheet = DocumentPageState(
+            url: url,
+            title: hit.name,
+            pageNumber: pageNumber
+        )
+    }
+
+    func openPageSelected() {
+        guard let hit = selectedHit else { return }
+        openPage(hit)
+    }
+
+    func focusSearch() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let window = NSApplication.shared.keyWindow
+            ?? NSApplication.shared.mainWindow
+            ?? NSApplication.shared.windows.first(where: { $0.canBecomeKey })
+        window?.makeKeyAndOrderFront(nil)
+        searchFocusRequest += 1
+    }
+
+    /// Open at timestamp. Existing `play` uses AVKit and seeks near `start`.
+    func openAtTimestamp(_ hit: SearchHit) {
+        play(hit)
+    }
+
+    func openAtTimestampSelected() {
+        guard let hit = selectedHit, hit.isTimedMedia else { return }
+        play(hit)
+    }
+
+    /// Open in-app AVKit, seeking near `start`. `PlayerView` clamps to zero.
     func play(_ hit: SearchHit) {
         let url = URL(fileURLWithPath: hit.path)
         guard FileManager.default.fileExists(atPath: url.path) else {

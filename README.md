@@ -64,8 +64,14 @@ are git-ignored.
 filters by kind, and each result shows filename and content highlights, with filename matches
 ranked first. The search field treats the last word as a prefix while you type, so `Scream for L`
 already finds `Scream for Lulu`; the CLI exposes the same mode as `--prefix-last`. Double-click a
-result to open it; ⌘↩ opens the selection and ⇧⌘R reveals it in Finder. Indexing runs in the
-background with progress and cancellation, and the Problems sheet mirrors `status --problems`.
+result to open it; ⌘↩ opens the selection, **Open Page** (⇧⌘P) opens a matching PDF `page N` in
+Findside’s native PDFKit viewer, **Open at Timestamp** (⇧⌘↩) seeks matching audio/video to
+`max(0, start - 2s)`, **Quick Look** (Space; Finder-style selection + ordered results) inspects a result, ⌘F focuses search, **⇧⌘Space** activates Findside + focuses search
+globally, and ⇧⌘R reveals it in Finder. **Quick Look**, **Open Page**, **Open at Timestamp**, and
+**Open in Default App** are also available from result menus. OS-global **⇧⌘Space** uses macOS
+global event monitoring; macOS may require user-granted Accessibility / keyboard-monitoring
+permission, while in-app **⇧⌘Space**, **⌘F**, and Quick Look need no extra permission. Indexing runs
+in the background with progress and cancellation, and the Problems sheet mirrors `status --problems`.
 
 The app is the bundle's main executable and starts one persistent
 `Contents/MacOS/findside serve` child for search, status, and indexing. There is no FFI and no

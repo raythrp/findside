@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DetailView: View {
     @ObservedObject var model: AppModel
+    @FocusState private var searchFieldFocused: Bool
 
     var body: some View {
         content
@@ -12,11 +13,18 @@ struct DetailView: View {
                 placement: .toolbar,
                 prompt: "Search filenames and contents"
             )
+            .searchFocused($searchFieldFocused)
+            .onChange(of: model.searchFocusRequest) { _, _ in
+                searchFieldFocused = true
+            }
             .toolbar { toolbarContent }
             .safeAreaInset(edge: .bottom, spacing: 0) { resultBar }
             .sheet(isPresented: $model.showingSettings) { SettingsView(model: model) }
             .sheet(isPresented: $model.showingProblems) {
                 ProblemsSheet(model: model)
+            }
+            .sheet(item: $model.pageSheet) { page in
+                PDFPageSheet(document: page)
             }
             .sheet(item: $model.player) { player in
                 PlayerView(title: player.title, url: player.url, start: player.start)
@@ -82,6 +90,9 @@ struct DetailView: View {
                             .contextMenu {
                                 if hit.isTimedMedia {
                                     Button(playTitle(for: hit)) { model.play(hit) }
+                                }
+                                if model.canOpenPage(hit) {
+                                    Button("Open Page") { model.openPage(hit) }
                                 }
                                 Button("Quick Look") {
                                     model.selection = hit.id

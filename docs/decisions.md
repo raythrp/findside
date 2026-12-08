@@ -499,3 +499,29 @@ make bundle
 Tests include scanned + mixed DOCX, PNG + JPEG where available, supported extension filtering,
 EMF-wrapped PDF detection, temporary cleanup, blank + corrupt behavior, native + embedded ordering
 where available, no renderer invocation, cancellation regression, FTS/CLI/serve/GUI unchanged.
+
+## ADR-25: Step 7 UX + release verification
+
+**Decision.** Keep Finder-style **Quick Look** and add completion verification without replacing
+existing actions.
+
+- Quick Look uses shared `QLPreviewPanel`; selected + ordered results; single click selects; double
+  click opens; Space toggles; context menu; source apps unaffected.
+- **Open Page** opens matching PDF `page N` / `page N (approx.)` in Findside native PDFKit viewer;
+  clamps to rendered page count; requires positive `page N`, existing PDF. PPTX slides, spreadsheet
+  rows, `embedded image N`, and Office `page N (approx.)` are displayed but not jumped to without a
+  rendered-location backend. `Open Page` shortcut **⇧⌘P**.
+- **Open at Timestamp** preserves in-app AVKit `play`, `source_location=audio/screen` not confused
+  with page location; `start` in seconds; matching content only; `max(0, start - 2)`; shortcut
+  **⇧⌘Return**; previously **Play Selected** / **Play from N** actions remain `play` + `playSelected`.
+  Audio + video; source `audio` spoken + `screen` on-screen.
+- **Focus Search** **⌘F**.
+- **Global shortcut** **⇧⌘Space**; activates Findside + focuses search. Both app-local + OS-global
+  `NSEvent` monitors installed. App-local consumes event; OS-global does not consume original event;
+  avoids double trigger when app active. OS-global requires user-granted macOS keyboard-monitoring /
+  Accessibility permission; Findside doesn't request it. App-local always works. Stop removes monitors.
+- **GUI tests:** source-location parsing, rejection cases, PDF kind + location gate, global shortcut
+  matching + extra modifiers + wrong key, timestamp `start - 2s` + clamp + invalid values. Existing
+  Quick Look tests + full FindsideCore + Findside app test targets.
+- **Release verification:** `make check`, `make test-samples`, `make bundle`, ad-hoc signing
+  `codesign --verify --deep --strict`, launch smoke + no orphan `FindsideApp` / `findside serve`.

@@ -22,6 +22,12 @@ struct PlayerView: View {
     /// Land slightly before the hit so context isn't lost.
     static let seekOffset: Double = 2.0
 
+    /// Matching moment clamped to the start of media; invalid values seek to 0.
+    static func seekSeconds(for start: Double?) -> Double {
+        guard let start, start.isFinite else { return 0 }
+        return max(0, start - seekOffset)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -58,7 +64,7 @@ struct PlayerView: View {
         let player = AVPlayer(url: url)
         self.player = player
 
-        let seek = max(0, (start ?? 0) - Self.seekOffset)
+        let seek = Self.seekSeconds(for: start)
         if seek > 0 {
             player.seek(to: CMTime(seconds: seek, preferredTimescale: 600))
         }
