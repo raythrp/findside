@@ -34,6 +34,11 @@ pub fn extract(path: &Path) -> Result<Vec<Page>> {
         for index in 0..count {
             // SAFETY: index is within pageCount.
             let Some(page) = (unsafe { document.pageAtIndex(index) }) else {
+                // Keep native numbering intact if PDFKit cannot vend a page.
+                // Pipeline skips empty pages, but cannot skip a missing number.
+                pages.push(Page {
+                    text: String::new(),
+                });
                 continue;
             };
             let mut text = unsafe { page.string() }
