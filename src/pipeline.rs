@@ -318,7 +318,10 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
 /// does not appear for every word-processing file.
 fn document_segments(text: String, label: &str) -> Vec<Segment> {
     let raw = text.split('\u{0C}').collect::<Vec<_>>();
-    let numbered = raw.iter().filter(|page| !page.trim().is_empty()).count() > 1;
+    let simple_single_page = !raw.is_empty()
+        && !raw[0].trim().is_empty()
+        && raw[1..].iter().all(|page| page.trim().is_empty());
+    let numbered = !simple_single_page;
     raw.into_iter()
         .enumerate()
         .filter_map(|(index, page)| {
@@ -385,6 +388,13 @@ mod tests {
         let segments = document_segments("only page".to_string(), "page");
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].source_location, None);
+    }
+
+    #[test]
+    fn document_segments_label_the_only_content_page_on_a_later_page() {
+        let segments = document_segments("\u{0C}two".to_string(), "page");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].source_location.as_deref(), Some("page 2"));
     }
 
     #[test]
