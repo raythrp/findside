@@ -73,6 +73,19 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertTrue(hit.isTimedMedia)
     }
 
+    func testDecodesLocationProvenance() throws {
+        let json = """
+            {"query":"invoice","count":1,"elapsed_ms":1,"results":[
+              {"path":"/tmp/ledger.xlsx","name":"ledger.xlsx","kind":"sheet",
+               "modified":"2026-01-02","match":"content","source_location":"Sheet1, row 42",
+               "snippet":"invoice \\u0001total\\u0002","name_highlight":"ledger.xlsx","score":-1.0}
+            ]}
+            """
+        let response = try JSONDecoder().decode(SearchResponse.self, from: Data(json.utf8))
+        let hit = try XCTUnwrap(response.results.first)
+        XCTAssertEqual(hit.sourceLocation, "Sheet1, row 42")
+    }
+
     func testDecodesEmptyStatusWhenIndexIsMissing() throws {
         let json = #"{"index":"/tmp/index.sqlite","exists":false}"#
         let status = try JSONDecoder().decode(StatusResponse.self, from: Data(json.utf8))

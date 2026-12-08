@@ -48,6 +48,8 @@ pub struct Hit {
     pub modified: String,
     pub start: Option<f64>,
     pub source: Option<Source>,
+    /// Page, slide, or spreadsheet row the matching segment came from.
+    pub source_location: Option<String>,
     pub snippet: Option<String>,
     pub name_highlight: String,
     pub matched: MatchSource,
@@ -113,6 +115,7 @@ WITH hits AS (
     SELECT s.file_id,
            s.start,
            s.source,
+           s.source_location,
            snippet(segments_fts, 1, char(1), char(2), '…', {SNIPPET_TOKENS}) AS snippet,
            highlight(segments_fts, 0, char(1), char(2)) AS name_highlight,
            bm25(segments_fts, 12.0, 1.0) AS score,
@@ -142,7 +145,8 @@ SELECT b.file_id,
        d.path,
        f.kind,
        COALESCE(date(f.mtime_ns / 1000000000, 'unixepoch'), ''),
-       f.name
+       f.name,
+       b.source_location
 FROM best b
 JOIN files f ON f.id = b.file_id
 JOIN folders d ON d.id = f.folder_id
@@ -170,6 +174,7 @@ LIMIT ?{limit_param}
             row.get::<_, String>(9)?,
             row.get::<_, String>(10)?,
             row.get::<_, String>(11)?,
+            row.get::<_, String>(12)?,
         ))
     })?;
 
@@ -187,6 +192,7 @@ LIMIT ?{limit_param}
             kind,
             modified,
             name,
+            location,
         ) = row?;
         let kind = Kind::from_key(&kind)
             .with_context(|| format!("index contains an unknown file kind: {kind}"))?;
@@ -203,6 +209,9 @@ LIMIT ?{limit_param}
             modified,
             start: content_match.then_some(start).flatten(),
             source: content_match.then(|| Source::from_str(&source)).flatten(),
+            source_location: content_match
+                .then_some(location)
+                .filter(|location| !location.is_empty()),
             snippet: (content_match && !snippet.is_empty()).then_some(snippet),
             name_highlight,
             matched: if name_match {
@@ -237,6 +246,7 @@ mod tests {
         Segment {
             start: None,
             source: None,
+            source_location: None,
             text: text.to_string(),
         }
     }
@@ -297,6 +307,36 @@ mod tests {
             hits.iter()
                 .all(|hit| hit.path.parent().unwrap() == Path::new("/tmp/invoices"))
         );
+    }
+
+    #[test]
+    fn reports_the_location_of_a_content_match() {
+        let (db, invoices, _) = setup();
+        add(
+            &db,
+            invoices,
+            "a.pdf",
+            Kind::Pdf,
+            1,
+            &[
+                Segment {
+                    start: None,
+                    source: None,
+                    source_location: Some("page 1".to_string()),
+                    text: "an unrelated introduction".to_string(),
+                },
+                Segment {
+                    start: None,
+                    source: None,
+                    source_location: Some("page 4".to_string()),
+                    text: "the invoice total is due".to_string(),
+                },
+            ],
+        );
+
+        let hits = search(&db, "invoice");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source_location.as_deref(), Some("page 4"));
     }
 
     #[test]

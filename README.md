@@ -197,9 +197,31 @@ must be in the filename.
 Results are ranked by bm25 and collapsed to one hit per file, showing the best matching snippet.
 `--json` emits `{query, count, elapsed_ms, results}`; each result has `path`, `name`, `kind`,
 `modified`, `match` (`name` or `content`), `start` for transcripts, an optional `snippet`,
-`name_highlight`, and the raw `score` (lower is better). Highlighted text is wrapped in `\u0001`
-and `\u0002` control characters so filenames containing brackets are not corrupted. Search never
-reads files — only the index built by `index`.
+`name_highlight`, an optional `source_location`, and the raw `score` (lower is better). Highlighted
+text is wrapped in `\u0001` and `\u0002` control characters so filenames containing brackets are not
+corrupted. Search never reads files — only the index built by `index`.
+
+### Source locations
+
+A content match carries a `source_location` saying where inside the file it came from. Both the CLI
+(text and `--json`, field `source_location`, absent when there is no finer granularity) and the app
+(a badge on the result) show it:
+
+| File kind | Location |
+|---|---|
+| PDF | `page N` (1-based page number) |
+| Word documents (`.doc`, `.docx`, `.odt`, `.rtf`, …) | `page N` when the document has page breaks |
+| Presentations (`.pptx`) | `slide N` (native slide number) |
+| Spreadsheets (`.xlsx`, `.xls`, `.ods`, …) | `SheetName, row N` (native sheet + 1-based row; blank rows still count) |
+| Plain text, images, other documents | none |
+| Audio / video | `start` timestamp + `source` (`audio` / `screen`) instead |
+
+Filename-only matches have no `source_location`. Word page numbers come from page breaks the system
+document reader inserts; they follow what the document lays out, not a rendered reflow. Single-page
+documents show no `page 1` label. Extraction produces one segment per PDF page, Office page,
+slide, and non-empty spreadsheet row; still, results are collapsed to one hit per file, showing the
+best matching location. This is schema v4; an existing index migrates in place, and documents are
+re-extracted once (extractor version bump) on the next indexing run.
 
 ## Performance
 

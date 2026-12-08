@@ -61,6 +61,8 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
     public let matchSource: String
     public let start: Double?
     public let source: String?
+    /// Page, slide, or spreadsheet row the matching content came from.
+    public let sourceLocation: String?
     public let snippet: String?
     public let nameHighlight: String
     public let score: Double
@@ -79,6 +81,7 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
         case matchSource = "match"
         case start
         case source
+        case sourceLocation = "source_location"
         case snippet
         case nameHighlight = "name_highlight"
         case score

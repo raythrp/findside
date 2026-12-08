@@ -332,3 +332,31 @@ also means retrying cannot accidentally index a new file or delete a healthy row
 cause has not changed. The UI must reload `status` to see the new result. Retry buttons are per
 run, not queued: if a folder is already indexing, that folder is skipped with a note. The CLI
 exposes the same three filters, which are mutually exclusive with `--skip-problems`.
+
+## ADR-22: Per-segment source locations (provenance)
+
+**Decision.** Segments carry an optional `source_location` string recording where in a file the content
+came from. Extractors populate it as follows: PDFs emit one segment per non-empty page with
+`page N`; word-processing documents split on form-feed page breaks from AppKit with `page N` when
+more than one page has text; `.pptx` emits one segment per slide with `slide N` from the native
+slide number; spreadsheets emit one segment per non-empty row with `SheetName, row N`, where `N`
+is the native 1-based row number in the sheet. Plain text, images, and media leave `source_location`
+empty. Timed media already carry `start` + `source`. Schema v4 adds `segments.source_location`; existing
+indexes migrate in place. `TEXT`, `IMAGE`, `AUDIO`, and `VIDEO` extractor versions are unchanged; `PDF`, `WORD`, `SHEET`, and `SLIDES` are bumped so a single re-extraction backfills locations.
+
+**Propagation.** `search` returns `source_location` on hits whose best matching segment is content (not a
+filename-only match); the CLI prints it on content hits in text mode and emits `source_location` in
+`--json`; `serve` includes `source_location`; the app shows it as a badge on the result. Results remain
+one hit per file, still collapsed to the best matching segment.
+
+**Why.** "Which page/slide/row was that?" is the first question a content match raises, especially
+in long documents and large sheets, and provenance is cheap metadata stored once at extraction
+time. Storing a human-readable label per segment keeps schema, FTS contract, CLI, and GUI simple;
+structured sub-fields (sheet vs row vs column, printed page numbers, OCR regions) can be added
+later if needed. Recording per-row segments improves match locality as well as provenance.
+
+**Cost.** Spreadsheets index one segment per row instead of one per sheet, which increases segment
+counts for large workbooks. Office page numbers depend on form feeds inserted by the system
+document reader and reflect how the document paginates, not necessarily a reader's rendered
+layout. Single-page documents show no `page 1`. Re-extraction is required once to populate
+locations on existing indexes.

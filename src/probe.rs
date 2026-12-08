@@ -32,8 +32,10 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
             let text = extraction
                 .segments
                 .iter()
-                .enumerate()
-                .map(|(index, segment)| format!("--- page {} ---\n{}", index + 1, segment.text))
+                .map(|segment| {
+                    let location = segment.source_location.as_deref().unwrap_or("page");
+                    format!("--- {location} ---\n{}", segment.text)
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             print_text(&text);
@@ -61,7 +63,26 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
                 );
             }
         }
-        Detail::Plain => print_text(&extraction.joined_text()),
+        Detail::Plain => {
+            if extraction
+                .segments
+                .iter()
+                .any(|segment| segment.source_location.is_some())
+            {
+                let text = extraction
+                    .segments
+                    .iter()
+                    .map(|segment| match &segment.source_location {
+                        Some(location) => format!("--- {location} ---\n{}", segment.text),
+                        None => segment.text.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                print_text(&text);
+            } else {
+                print_text(&extraction.joined_text());
+            }
+        }
     }
 
     Ok(())

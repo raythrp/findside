@@ -13,7 +13,12 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use zip::ZipArchive;
 
-pub fn extract(path: &Path) -> Result<String> {
+pub struct Slide {
+    pub number: u32,
+    pub text: String,
+}
+
+pub fn extract(path: &Path) -> Result<Vec<Slide>> {
     let file = File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("{} is not a valid PPTX package", path.display()))?;
@@ -34,16 +39,12 @@ pub fn extract(path: &Path) -> Result<String> {
             .with_context(|| format!("could not read {name}"))?;
         let text = slide_text(&xml)?;
         if !text.trim().is_empty() {
-            slides.push((number, text));
+            slides.push(Slide { number, text });
         }
     }
 
-    slides.sort_by_key(|(number, _)| *number);
-    let mut output = String::new();
-    for (number, text) in slides {
-        output.push_str(&format!("## Slide {number}\n{text}\n\n"));
-    }
-    Ok(output)
+    slides.sort_by_key(|slide| slide.number);
+    Ok(slides)
 }
 
 /// Return the slide number for `ppt/slides/slideN.xml`, ignoring related parts.
@@ -102,6 +103,7 @@ fn slide_text(xml: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn extracts_runs_and_paragraph_breaks() {
@@ -116,5 +118,39 @@ mod tests {
         assert_eq!(slide_number("ppt/slides/_rels/slide1.xml.rels"), None);
         assert_eq!(slide_number("ppt/slides/slide.xml"), None);
         assert_eq!(slide_number("ppt/slideMasters/slideMaster1.xml"), None);
+    }
+
+    #[test]
+    fn extracts_one_entry_per_slide_with_native_slide_numbers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "findside-slides-{}-{nanos}.pptx",
+            std::process::id()
+        ));
+
+        {
+            let file = File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, text) in [("slide1.xml", "First"), ("slide3.xml", "Third")] {
+                zip.start_file(format!("ppt/slides/{name}"), options)
+                    .unwrap();
+                let xml = format!(r#"<p:sld><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sld>"#);
+                zip.write_all(xml.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let slides = extract(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(slides.len(), 2);
+        assert_eq!(slides[0].number, 1);
+        assert_eq!(slides[0].text, "First");
+        assert_eq!(slides[1].number, 3);
+        assert_eq!(slides[1].text, "Third");
     }
 }

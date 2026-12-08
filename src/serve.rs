@@ -355,6 +355,7 @@ fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
                 "match": hit.matched.as_str(),
                 "start": hit.start,
                 "source": hit.source.map(|s| s.as_str()),
+                "source_location": hit.source_location,
                 "snippet": hit.snippet,
                 "name_highlight": hit.name_highlight,
                 "score": hit.score,

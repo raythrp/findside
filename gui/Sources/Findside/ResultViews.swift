@@ -110,6 +110,19 @@ struct HitRow: View {
                             )
                     }
 
+                    if let location = hit.sourceLocation, !location.isEmpty {
+                        Text(location)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(Color.secondary.opacity(0.12))
+                            )
+                    }
+
                     Spacer(minLength: 12)
 
                     Text(KindAppearance.label(for: hit.kind))

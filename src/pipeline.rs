@@ -1,8 +1,9 @@
 //! One extraction pipeline shared by `probe` and the indexer.
 //!
 //! Each file becomes a list of segments. Text-like files produce a single
-//! segment; PDFs produce one segment per page; audio, video, and video frames
-//! produce one segment per recognized chunk or distinct on-screen text.
+//! segment; PDFs, documents, slides, and spreadsheets produce one segment per
+//! page, slide, or row; audio, video, and video frames produce one segment per
+//! recognized chunk or distinct on-screen text.
 
 use std::path::Path;
 
@@ -44,6 +45,9 @@ impl Source {
 pub struct Segment {
     pub start: Option<f64>,
     pub source: Option<Source>,
+    /// Human-readable location within the file, such as `page 12`, `slide 3`,
+    /// or `Sheet1, row 42`. Timed media uses `start` and `source` instead.
+    pub source_location: Option<String>,
     pub text: String,
 }
 
@@ -128,9 +132,12 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
             let count = pages.len();
             let segments = pages
                 .into_iter()
-                .map(|page| Segment {
+                .enumerate()
+                .filter(|(_, page)| !page.text.trim().is_empty())
+                .map(|(index, page)| Segment {
                     start: None,
                     source: None,
+                    source_location: Some(format!("page {}", index + 1)),
                     text: page.text,
                 })
                 .collect();
@@ -142,15 +149,42 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
         Kind::WordProcessing => {
             require_main_thread()?;
             let text = macos::office::read_word_processing(path)?;
-            Ok(plain(text, Detail::Plain))
+            Ok(Extraction {
+                segments: document_segments(text, "page"),
+                detail: Detail::Plain,
+            })
         }
         Kind::Spreadsheet => {
-            let text = macos::office::read_spreadsheet(path)?;
-            Ok(plain(text, Detail::Plain))
+            let rows = macos::office::read_spreadsheet(path)?;
+            let segments = rows
+                .into_iter()
+                .map(|row| Segment {
+                    start: None,
+                    source: None,
+                    source_location: Some(format!("{}, row {}", row.sheet, row.row)),
+                    text: row.text,
+                })
+                .collect();
+            Ok(Extraction {
+                segments,
+                detail: Detail::Plain,
+            })
         }
         Kind::Presentation => {
-            let text = crate::pptx::extract(path)?;
-            Ok(plain(text, Detail::Plain))
+            let slides = crate::pptx::extract(path)?;
+            let segments = slides
+                .into_iter()
+                .map(|slide| Segment {
+                    start: None,
+                    source: None,
+                    source_location: Some(format!("slide {}", slide.number)),
+                    text: slide.text,
+                })
+                .collect();
+            Ok(Extraction {
+                segments,
+                detail: Detail::Plain,
+            })
         }
         Kind::Image => {
             let lines = macos::ocr::recognize(path)?;
@@ -169,6 +203,7 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
                 segments: vec![Segment {
                     start: None,
                     source: None,
+                    source_location: None,
                     text,
                 }],
                 detail: Detail::Image {
@@ -245,6 +280,7 @@ fn audio_segments(segments: Vec<macos::audio::Segment>) -> Vec<Segment> {
         .map(|segment| Segment {
             start: Some(segment.start),
             source: Some(Source::Audio),
+            source_location: None,
             text: segment.text,
         })
         .collect()
@@ -256,6 +292,7 @@ fn screen_segments(segments: Vec<macos::video::Segment>) -> Vec<Segment> {
         .map(|segment| Segment {
             start: Some(segment.start),
             source: Some(Source::Screen),
+            source_location: None,
             text: segment.text,
         })
         .collect()
@@ -268,6 +305,7 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
             .map(|segment| Segment {
                 start: Some(segment.start),
                 source: Some(source),
+                source_location: None,
                 text: segment.text,
             })
             .collect(),
@@ -275,11 +313,35 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
     }
 }
 
+/// Split document text on the form feeds AppKit inserts at page boundaries.
+/// A single-page document keeps one unlabeled segment so a lone `page 1` badge
+/// does not appear for every word-processing file.
+fn document_segments(text: String, label: &str) -> Vec<Segment> {
+    let raw = text.split('\u{0C}').collect::<Vec<_>>();
+    let numbered = raw.iter().filter(|page| !page.trim().is_empty()).count() > 1;
+    raw.into_iter()
+        .enumerate()
+        .filter_map(|(index, page)| {
+            let page = page.trim();
+            if page.is_empty() {
+                return None;
+            }
+            Some(Segment {
+                start: None,
+                source: None,
+                source_location: numbered.then(|| format!("{label} {}", index + 1)),
+                text: page.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn plain(text: String, detail: Detail) -> Extraction {
     Extraction {
         segments: vec![Segment {
             start: None,
             source: None,
+            source_location: None,
             text,
         }],
         detail,
@@ -290,4 +352,48 @@ fn require_main_thread() -> Result<()> {
     objc2::MainThreadMarker::new()
         .context("AppKit document loading must run on the main thread")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn locations(segments: &[Segment]) -> Vec<Option<String>> {
+        segments.iter().map(|s| s.source_location.clone()).collect()
+    }
+
+    #[test]
+    fn document_segments_split_on_form_feeds_and_number_pages() {
+        let segments = document_segments(
+            "first page\u{0C}second page\u{0C}third page\u{0C}".to_string(),
+            "page",
+        );
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            locations(&segments),
+            vec![
+                Some("page 1".to_string()),
+                Some("page 2".to_string()),
+                Some("page 3".to_string()),
+            ]
+        );
+        assert_eq!(segments[1].text, "second page");
+    }
+
+    #[test]
+    fn document_segments_keep_single_page_documents_unlabeled() {
+        let segments = document_segments("only page".to_string(), "page");
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].source_location, None);
+    }
+
+    #[test]
+    fn document_segments_keep_native_page_numbers_without_renumbering() {
+        let segments = document_segments("\u{0C}two\u{0C}   \u{0C}four".to_string(), "page");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(
+            locations(&segments),
+            vec![Some("page 2".to_string()), Some("page 4".to_string())]
+        );
+    }
 }

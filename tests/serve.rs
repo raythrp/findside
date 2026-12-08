@@ -166,6 +166,16 @@ fn index_search_reindex_and_remove_round_trip() {
     let (_, search) = daemon.wait(id);
     assert_eq!(search["result"]["count"], 1, "search: {search}");
     assert_eq!(search["result"]["results"][0]["name"], "invoice.txt");
+    assert!(
+        search["result"]["results"][0]
+            .get("source_location")
+            .is_some(),
+        "source_location key must always be present: {search}"
+    );
+    assert!(
+        search["result"]["results"][0]["source_location"].is_null(),
+        "plain text has no finer-grained location: {search}"
+    );
 
     // Incremental reindex: nothing changed and no force was requested.
     let id = daemon.request(
@@ -462,4 +472,48 @@ fn retry_problems_is_explicit_and_scoped() {
     );
     let (_, normal) = daemon.wait(id);
     assert_eq!(normal["result"]["indexed"], 1, "normal: {normal}");
+}
+
+#[test]
+fn pptx_matches_report_slide_location() {
+    use std::io::Write;
+
+    let temp = TempDir::new("slides");
+    let folder = temp.path().join("documents");
+    fs::create_dir_all(&folder).unwrap();
+
+    {
+        let file = fs::File::create(folder.join("deck.pptx")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in [
+            ("slide1.xml", "Introduction"),
+            ("slide2.xml", "Findside slides test needle"),
+        ] {
+            zip.start_file(format!("ppt/slides/{name}"), options)
+                .unwrap();
+            let xml = format!(r#"<p:sld><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sld>"#);
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    let mut daemon = Daemon::start(&temp.path().join("index.sqlite"));
+    let id = daemon.request(
+        "indexFolder",
+        json!({"folder": folder, "allowNetwork": false, "skipProblems": false}),
+    );
+    let (_, result) = daemon.wait(id);
+    assert_eq!(result["result"]["indexed"], 1, "index failed: {result}");
+
+    let id = daemon.request(
+        "search",
+        json!({"query": "needle", "limit": 20, "prefixLast": true}),
+    );
+    let (_, search) = daemon.wait(id);
+    assert_eq!(search["result"]["count"], 1, "search: {search}");
+    assert_eq!(
+        search["result"]["results"][0]["source_location"], "slide 2",
+        "search: {search}"
+    );
 }

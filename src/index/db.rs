@@ -43,20 +43,31 @@ fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     db_path.with_file_name(format!("{name}-{suffix}"))
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Bump a version when its extractor starts producing different segments.
 /// Existing rows default to 0, so only extractors that actually changed need
 /// their version raised. Unchanged media is then re-extracted without forcing
 /// a full document pass.
-const DOCUMENT_EXTRACTOR_VERSION: i64 = 0;
+const TEXT_EXTRACTOR_VERSION: i64 = 0;
+const PDF_EXTRACTOR_VERSION: i64 = 1;
+const WORD_EXTRACTOR_VERSION: i64 = 1;
+const SHEET_EXTRACTOR_VERSION: i64 = 1;
+const SLIDES_EXTRACTOR_VERSION: i64 = 1;
+const IMAGE_EXTRACTOR_VERSION: i64 = 0;
 const AUDIO_EXTRACTOR_VERSION: i64 = 0;
 const VIDEO_EXTRACTOR_VERSION: i64 = 1;
+
 pub fn extractor_version(kind: Kind) -> i64 {
     match kind {
+        Kind::Text => TEXT_EXTRACTOR_VERSION,
+        Kind::Pdf => PDF_EXTRACTOR_VERSION,
+        Kind::WordProcessing => WORD_EXTRACTOR_VERSION,
+        Kind::Spreadsheet => SHEET_EXTRACTOR_VERSION,
+        Kind::Presentation => SLIDES_EXTRACTOR_VERSION,
+        Kind::Image => IMAGE_EXTRACTOR_VERSION,
         Kind::Audio => AUDIO_EXTRACTOR_VERSION,
         Kind::Video => VIDEO_EXTRACTOR_VERSION,
-        _ => DOCUMENT_EXTRACTOR_VERSION,
     }
 }
 
@@ -91,6 +102,7 @@ CREATE TABLE IF NOT EXISTS segments (
     seq     INTEGER NOT NULL,
     start   REAL,
     source  TEXT NOT NULL DEFAULT '',
+    source_location TEXT NOT NULL DEFAULT '',
     name    TEXT NOT NULL,
     text    TEXT NOT NULL
 );
@@ -279,8 +291,13 @@ impl Db {
             1 => {
                 migrate_v1_to_v2(&conn)?;
                 migrate_v2_to_v3(&conn)?;
+                migrate_v3_to_v4(&conn)?;
             }
-            2 => migrate_v2_to_v3(&conn)?,
+            2 => {
+                migrate_v2_to_v3(&conn)?;
+                migrate_v3_to_v4(&conn)?;
+            }
+            3 => migrate_v3_to_v4(&conn)?,
             _ => {}
         }
 
@@ -414,8 +431,8 @@ impl Db {
         {
             let name = file_name(path);
             let mut insert = tx.prepare(
-                "INSERT INTO segments (file_id, seq, start, source, name, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO segments (file_id, seq, start, source, source_location, name, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (seq, segment) in segments.iter().enumerate() {
                 insert.execute(params![
@@ -423,6 +440,7 @@ impl Db {
                     seq as i64,
                     segment.start,
                     segment.source.map(|source| source.as_str()).unwrap_or(""),
+                    segment.source_location.as_deref().unwrap_or(""),
                     name,
                     segment.text
                 ])?;
@@ -695,6 +713,17 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Upgrade a v3 index with per-segment source locations. Location-producing
+/// extractors (PDF, word, sheets, slides) have a newer version so they are
+/// re-extracted once on the next run; text, images, and media keep their rows.
+fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("ALTER TABLE segments ADD COLUMN source_location TEXT NOT NULL DEFAULT '';")?;
+    tx.pragma_update(None, "user_version", 4)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -756,6 +785,7 @@ mod tests {
         Segment {
             start: None,
             source: None,
+            source_location: None,
             text: text.to_string(),
         }
     }
@@ -822,10 +852,95 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn migrates_v3_index_adding_location() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "findside-migrate-v3-{}-{nanos}.sqlite",
+            std::process::id()
+        ));
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 3;
+                 CREATE TABLE folders (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT NOT NULL UNIQUE,
+                     added_at INTEGER NOT NULL,
+                     last_indexed_at INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     folder_id INTEGER NOT NULL REFERENCES folders(id),
+                     path TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     skip_reason TEXT,
+                     indexed_at INTEGER,
+                     extractor_version INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE(folder_id, path)
+                 );
+                 CREATE TABLE segments (
+                     id INTEGER PRIMARY KEY,
+                     file_id INTEGER NOT NULL REFERENCES files(id),
+                     seq INTEGER NOT NULL,
+                     start REAL,
+                     source TEXT NOT NULL DEFAULT '',
+                     name TEXT NOT NULL,
+                     text TEXT NOT NULL
+                 );
+                 INSERT INTO folders (id, path, added_at) VALUES (1, '/tmp/old', 0);
+                 INSERT INTO files
+                     (id, folder_id, path, name, kind, size, mtime_ns, status)
+                 VALUES (1, 1, 'report.pdf', 'report.pdf', 'pdf', 10, 1, 'indexed');
+                 INSERT INTO segments (file_id, seq, start, source, name, text)
+                 VALUES (1, 0, NULL, '', 'report.pdf', 'migrated content');",
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+
+        let has_source_location: i64 = db
+            .conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('segments') WHERE name = 'source_location'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_source_location, 1);
+
+        let source_location: String = db
+            .conn
+            .query_row("SELECT source_location FROM segments LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(source_location, "");
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -843,6 +958,36 @@ mod tests {
 
         db.delete_file(file).unwrap();
         assert_eq!(db.count_matches("zebracorn").unwrap(), 0);
+    }
+
+    #[test]
+    fn recorded_location_is_persisted_on_the_segment() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        db.record_indexed(
+            folder,
+            "a.pdf",
+            Kind::Pdf,
+            10,
+            1,
+            &[Segment {
+                start: None,
+                source: None,
+                source_location: Some("page 3".to_string()),
+                text: "the invoice total".to_string(),
+            }],
+        )
+        .unwrap();
+
+        let source_location: String = db
+            .conn
+            .query_row(
+                "SELECT source_location FROM segments WHERE text != ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source_location, "page 3");
     }
 
     #[test]

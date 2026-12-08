@@ -352,6 +352,8 @@ struct JsonHit<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    source_location: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     snippet: Option<&'a str>,
     name_highlight: &'a str,
     score: f64,
@@ -398,6 +400,7 @@ fn run_search(
                     matched: hit.matched.as_str(),
                     start: hit.start,
                     source: hit.source.map(|source| source.as_str()),
+                    source_location: hit.source_location.as_deref(),
                     snippet: hit.snippet.as_deref(),
                     name_highlight: &hit.name_highlight,
                     score: hit.score,
@@ -446,6 +449,10 @@ fn print_hits(query: &str, hits: &[search::Hit], elapsed: std::time::Duration) {
                 meta.push_str(" · ");
                 meta.push_str(source.label());
             }
+        }
+        if let Some(location) = &hit.source_location {
+            meta.push_str(" · ");
+            meta.push_str(location);
         }
         if hit.matched == search::MatchSource::Name {
             meta.push_str(" · name match");
