@@ -144,29 +144,13 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
         Kind::Pdf => {
             let pages = macos::pdf::extract(path)?;
             let count = pages.len();
-            let segments = pages
-                .into_iter()
-                .enumerate()
-                .filter(|(_, page)| !page.text.trim().is_empty())
-                .map(|(index, page)| Segment {
-                    start: None,
-                    source: None,
-                    source_location: Some(format!("page {}", index + 1)),
-                    text: page.text,
-                })
-                .collect();
+            let segments = pdf_pages_to_segments(pages);
             Ok(Extraction {
                 segments,
                 detail: Detail::Pdf { pages: count },
             })
         }
-        Kind::WordProcessing => {
-            let text = macos::office::read_word_processing(path)?;
-            Ok(Extraction {
-                segments: document_segments(text, "page"),
-                detail: Detail::Plain,
-            })
-        }
+        Kind::WordProcessing => extract_word_processing(path),
         Kind::Spreadsheet => {
             let rows = macos::office::read_spreadsheet(path)?;
             let segments = rows
@@ -326,10 +310,120 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
     }
 }
 
+fn extract_word_processing(path: &Path) -> Result<Extraction> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+
+    if extension.as_deref() == Some("docx") {
+        extract_docx(path)
+    } else {
+        let text = macos::office::read_word_processing(path)?;
+        Ok(Extraction {
+            segments: document_segments_approximate_pages(text),
+            detail: Detail::Plain,
+        })
+    }
+}
+
+fn extract_docx(path: &Path) -> Result<Extraction> {
+    match macos::docx_render::render_docx_to_pdf(path) {
+        Ok(Some(rendered)) => {
+            let pages = macos::pdf::extract_all_pages_with_ocr(&rendered.pdf_path)?;
+            return Ok(Extraction {
+                segments: pdf_pages_to_segments(pages),
+                detail: Detail::Plain,
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(
+                "findside: rendered DOCX extraction failed for {}; using approximate native + embedded-image extraction: {err:#}",
+                path.display()
+            );
+        }
+    }
+
+    extract_docx_fallback(path)
+}
+
+fn extract_docx_fallback(path: &Path) -> Result<Extraction> {
+    let mut segments = Vec::new();
+    let mut first_error = None;
+
+    match macos::office::read_word_processing(path) {
+        Ok(text) => segments.extend(document_segments_approximate_pages(text)),
+        Err(err) => {
+            eprintln!(
+                "findside: native DOCX text extraction failed for {}; trying embedded images: {err:#}",
+                path.display()
+            );
+            first_error = Some(err);
+        }
+    }
+
+    match macos::docx::ocr_embedded_images(path) {
+        Ok(embedded) => {
+            segments.extend(embedded.into_iter().map(|image| Segment {
+                start: None,
+                source: None,
+                source_location: Some(format!("embedded image {}", image.number)),
+                text: image.text,
+            }));
+        }
+        Err(err) => {
+            eprintln!(
+                "findside: embedded DOCX image OCR failed for {}: {err:#}",
+                path.display()
+            );
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        }
+    }
+
+    if segments.is_empty()
+        && let Some(err) = first_error
+    {
+        return Err(err);
+    }
+
+    Ok(Extraction {
+        segments,
+        detail: Detail::Plain,
+    })
+}
+
+fn pdf_pages_to_segments(pages: Vec<macos::pdf::Page>) -> Vec<Segment> {
+    pages
+        .into_iter()
+        .enumerate()
+        .filter(|(_, page)| !page.text.trim().is_empty())
+        .map(|(index, page)| Segment {
+            start: None,
+            source: None,
+            source_location: Some(format!("page {}", index + 1)),
+            text: page.text,
+        })
+        .collect()
+}
+
+/// AppKit form-feeds approximate rendered page boundaries. Do not claim they
+/// are native Word page numbers unless a rendered-layout backend verified them.
+fn document_segments_approximate_pages(text: String) -> Vec<Segment> {
+    document_segments_inner(text, |index| format!("page {index} (approx.)"))
+}
+
 /// Split document text on the form feeds AppKit inserts at page boundaries.
 /// A single-page document keeps one unlabeled segment so a lone `page 1` badge
 /// does not appear for every word-processing file.
+#[cfg(test)]
 fn document_segments(text: String, label: &str) -> Vec<Segment> {
+    document_segments_inner(text, |index| format!("{label} {index}"))
+}
+
+fn document_segments_inner(text: String, location_for: impl Fn(usize) -> String) -> Vec<Segment> {
     let raw = text.split('\u{0C}').collect::<Vec<_>>();
     let simple_single_page = !raw.is_empty()
         && !raw[0].trim().is_empty()
@@ -345,7 +439,7 @@ fn document_segments(text: String, label: &str) -> Vec<Segment> {
             Some(Segment {
                 start: None,
                 source: None,
-                source_location: numbered.then(|| format!("{label} {}", index + 1)),
+                source_location: numbered.then(|| location_for(index + 1)),
                 text: page.to_string(),
             })
         })
@@ -431,6 +525,29 @@ mod tests {
     }
 
     #[test]
+    fn scanned_docx_embedded_images_are_extracted() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/scanned-sample.docx");
+        let extraction = extract(&path, Kind::WordProcessing, &Options::default()).unwrap();
+
+        assert!(
+            extraction
+                .joined_text()
+                .contains("Findside scanned PDF test needle"),
+            "scanned DOCX output: {:?}",
+            extraction.joined_text()
+        );
+        let location = extraction
+            .segments
+            .iter()
+            .find(|segment| !segment.text.trim().is_empty())
+            .and_then(|segment| segment.source_location.as_deref());
+        assert!(
+            location == Some("page 1") || location == Some("embedded image 1"),
+            "source location: {location:?}"
+        );
+    }
+
+    #[test]
     fn word_processing_extraction_works_off_the_main_thread() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -499,6 +616,30 @@ mod tests {
             ]
         );
         assert_eq!(segments[1].text, "second page");
+    }
+
+    #[test]
+    fn docx_fallback_pages_are_marked_approximate() {
+        let segments = document_segments_approximate_pages("one\u{0C}two".to_string());
+        assert_eq!(
+            locations(&segments),
+            vec![
+                Some("page 1 (approx.)".to_string()),
+                Some("page 2 (approx.)".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn rendered_pdf_pages_keep_native_numbers_without_renumbering() {
+        let page = |text: &str| macos::pdf::Page {
+            text: text.to_string(),
+        };
+        let segments = pdf_pages_to_segments(vec![page("first"), page("   "), page("third")]);
+        assert_eq!(
+            locations(&segments),
+            vec![Some("page 1".to_string()), Some("page 3".to_string())]
+        );
     }
 
     #[test]

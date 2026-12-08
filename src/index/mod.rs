@@ -372,7 +372,20 @@ pub fn run_with_cancel(
             }
         }
 
-        match pipeline::extract(&file.absolute, file.kind, &extract_options) {
+        let cancelled_before_extraction =
+            cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let extraction_result = pipeline::extract(&file.absolute, file.kind, &extract_options);
+        // Rendered documents (especially DOCX) can occupy an external renderer
+        // for a while. Discard output if cancellation arrived during extraction;
+        // renderer-specific mid-conversion cancellation is renderer-dependent.
+        if !cancelled_before_extraction
+            && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            summary.cancelled = true;
+            break;
+        }
+
+        match extraction_result {
             Ok(extraction) if !extraction.is_empty() => {
                 summary.segments += extraction.segments.len();
                 summary.chars += extraction.char_count();

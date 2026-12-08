@@ -1,5 +1,7 @@
 pub mod actions;
 pub mod audio;
+pub mod docx;
+pub mod docx_render;
 pub mod media;
 pub mod ocr;
 pub mod office;

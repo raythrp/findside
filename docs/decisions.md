@@ -337,7 +337,9 @@ exposes the same three filters, which are mutually exclusive with `--skip-proble
 
 **Decision.** Segments carry an optional `source_location` string recording where in a file the content
 came from. Extractors populate it as follows: PDFs emit one segment per non-empty page with
-`page N`; word-processing documents split on form-feed page breaks from AppKit with `page N` when
+`page N`; `.docx` documents render through local Microsoft Word to PDF when available, preserving
+actual rendered `page N`, native + embedded-image content, and scanned/mixed-page OCR; other
+word-processing documents split on form-feed page breaks from AppKit with `page N (approx.)` when
 more than one page has text; `.pptx` emits one segment per slide with `slide N` from the native
 slide number; spreadsheets emit one segment per non-empty row with `SheetName, row N`, where `N`
 is the native 1-based row number in the sheet. CSV and TSV, which are plain-text kinds, emit one
@@ -358,10 +360,9 @@ structured sub-fields (sheet vs row vs column, printed page numbers, OCR regions
 later if needed. Recording per-row segments improves match locality as well as provenance.
 
 **Cost.** Spreadsheets index one segment per row instead of one per sheet, which increases segment
-counts for large workbooks. Office page numbers depend on form feeds inserted by the system
-document reader and reflect how the document paginates, not necessarily a reader's rendered
-layout. Single-page documents show no `page 1`. Re-extraction is required once to populate
-locations on existing indexes.
+counts for large workbooks. Exact `.docx` pagination requires Microsoft Word; AppKit form-feed
+numbering is approximate without rendered layout. Single-page approximate documents show no
+`page 1`. Re-extraction is required once to populate locations on existing indexes.
 
 ## ADR-23: Scanned PDF OCR, off-main Office reads, and `~$` lock exclusion
 
@@ -370,8 +371,8 @@ locations on existing indexes.
 1. **Word extraction no longer imposes `MainThreadMarker`.** Findside `serve` indexes each folder on
    a worker thread. AppKit document reading used by `.doc`, `.docx`, `.odt`, `.rtf`, and `.wordml`
    does not require Findside to pre-reject those workers. `read_word_processing()` remains inside an
-   autorelease pool. The existing `document_segments` processing and per-page `source_location` are
-   unchanged. Tests cover extraction off the main thread and a real `serve` `indexFolder` request.
+   autorelease pool. The existing per-page `source_location` pipeline remains in use; `.docx` uses rendered
+   pagination when Microsoft Word is available and `page N (approx.)` otherwise. Tests cover extraction off the main thread and a real `serve` `indexFolder` request.
 
    The earlier `AppKit document loading must run on the main thread` failures were caused by this
    Findside check, not by corrupt documents. On a scan of `Internship`, removing only the check
@@ -396,15 +397,111 @@ locations on existing indexes.
 **Why.** The first issue blocked hundreds of valid Office documents in normal app-driven indexing.
 The second makes scanned PDFs searchable without external tools while preserving provenance. The
 third removes false problems created by Office temporary files, not by Findside. All processing
-remains local; no network OCR or external converter is added.
+remains local; no network OCR or external converter is added. Scanned `.docx` OCR is documented in
+ADR-24.
 
 **Cost.** Image-only PDF pages cost rendering + OCR time and bounded per-page memory; render scale
 is reduced for very large pages. OCR quality depends on scan quality, fonts, language, rotation,
 and Vision recognition. Multi-page scanned documents can take substantially longer than text PDFs.
-Scanned Word pages are separate from scanned-PDF OCR. Findside does not infer `OCR` vs `text layer`
+Scanned Word pages use rendered-DOCX + PDF OCR when Microsoft Word is available; embedded-image
+OCR remains a fallback. Findside does not infer `OCR` vs `text layer`
 in `source_location`; it records location, not extraction method.
 
 **Recovery.** Back up `~/Library/Application Support/Findside/index.sqlite`, rebuild Findside, run a
 normal rescan of affected folders, or use **Retry Failed** for existing `error` rows and
 **Retry Skipped** for scanned `no extractable text` PDFs. Normal `skip_problems` passes do not retry
 problems implicitly. **Retry Failed** alone does not prune `~$`; run a normal clean rescan.
+
+## ADR-24: Rendered DOCX pagination, scanned + mixed images, honest fallbacks
+
+**Decision.** `.docx` extraction prefers actual rendered pagination over AppKit form-feed estimates.
+
+### Accurate path
+
+When local **Microsoft Word** is installed (`/Applications` or `~/Applications`, resolved by bundle
+id `com.microsoft.Word`), Findside:
+
+1. copies the `.docx` to a temporary `input.docx`; originals are never saved or modified;
+2. uses `/usr/bin/osascript` with a temporary AppleScript file;
+3. opens the copy read-only with conversion/repair dialogs disabled;
+4. saves it as temporary PDF with `format PDF`;
+5. closes only that renderer-opened document without saving; close on error; clean up temporary
+   source, PDF, script, and rendered output;
+6. extracts PDFKit native text **and Vision OCR on every rendered page**, appending newly recognized
+   image lines not already present. Scanned-only and mixed native + embedded-image pages are covered;
+7. emits `page N`, where `N` is physical rendered page number, not necessarily a printed footer or a
+   restarted section number;
+8. preserves accurate `source_location` through FTS, CLI `source_location`, serve `source_location`,
+   and the app badge.
+
+**Conditional renderer discovery + concurrency.** No Word requirement exists for native `.docx`
+fallback. Conversion is serialized per process by `DOCX_RENDER_MUTEX`. AppleScript `with timeout` and
+an outer process timeout apply. Renderer process killing does not kill Microsoft Word itself; targeted
+close attempts close only `input.docx`. Check Findside cancellation around conversion; conversion
+currently cannot be cancelled midway inside Word.
+
+### Correcting disproven form-feed assumptions
+
+AppKit `NSAttributedString` U+000C form-feeds are **not reliable Word rendered-page breaks**. They
+can count differently from Word because layout, fonts, page size, sections, tables, images, margins,
+and breaks differ.
+
+Concrete verified regression:
+
+```text
+MERGED - Standardization No Data.docx
+query: Standardization No Data Block Leave Setting Parameter
+old Findside location: page 161
+old Findside location with approximate fallback: page 161 (approx.)
+actual rendered page: page 314
+matching content on rendered page 314
+rendered page 161 does not contain match
+Microsoft Word itself reports active end page number = 314
+```
+
+The corrected rendered pipeline reports **`page 314`** for that match. A separate check on rendered
+PDF reported `page 314`. Findside `page N` no longer implies AppKit form-feed `page N`.
+
+### Fallback accuracy
+
+Without a renderer, or when renderer conversion fails:
+
+- AppKit form-feeds emit `page N (approx.)`, not `page N`;
+- **do not claim actual rendered-page accuracy**;
+- native `.docx` content remains searchable;
+- every recoverable supported embedded image can be OCR'd and emitted as `embedded image N`, in
+  package order, not rendered page order;
+- `embedded image N` is **not** `page N`;
+- if neither renderer nor native nor embedded content produces output, a truly empty document stays
+  `no extractable text`; actual native/OCR/rendering failures can be reported as errors according to
+  what remains available.
+
+**Embedded-image support.** Fallback reads `word/media/*.{png,jpg,jpeg,tif,tiff,gif,bmp,webp,heic,
+heif}`. It OCRs supported embedded images without requiring Word. Package order preserves a stable
+numbering but cannot establish document rendered order. Unsupported `.emf` / `.wmf` / OLE / SVG and
+other embedded payloads need rendered-page rendering. **Coverage investigation:** all 265 skipped
+`.docx` files in `Internship` contained no native `<w:t>` text; all contained embedded media; all
+1,375 supported embedded image files tested produced Vision OCR lines; at least one image with
+recoverable text was found in every document. Package count included 1,374 PNG + 1 JPEG.
+
+### Version + recovery
+
+`WORD_EXTRACTOR_VERSION` is bumped **1 → 2**. Existing `.docx` rows must re-extract once; approximate
+`page N`, incorrect `page N`, `no extractable text`, `embedded image N`, and previously skipped
+image-only documents cannot remain current. Backup `~/Library/Application Support/Findside/index.sqlite`.
+Run a normal rescan (or explicitly retry skipped/failed `.docx`, then normal rescan for
+version-triggered re-extraction); incremental unchanged checks still honor `extractor_version`.
+No schema change is required; `source_location` remains a human-readable string.
+
+### Tests
+
+- concrete rendered-page regression for `MERGED - Standardization No Data.docx` → `page 314`;
+- simple `.docx` rendered page 1;
+- scanned `.docx` embedded image OCR + `page 1` or `embedded image 1` fallback;
+- mixed native + embedded-image `.docx`; both kinds of content found on `page 1`;
+- page rendering + scanned PDF OCR; truly blank; corrupt + locked fallback/failure;
+- native AppKit fallback marked `page N (approx.)`;
+- `embedded image N` never called `page N`;
+- `pdf_pages_to_segments` preserves native numbering with blank pages;
+- renderer temp cleanup + conversion failure; concurrency; construction safety; no original writes;
+- `make check`, `make test-samples`, `make bundle`, full `Internship` scratch scan + recovery scan.
