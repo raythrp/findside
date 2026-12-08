@@ -150,11 +150,21 @@ public struct FileCounts: Decodable, Sendable {
 }
 
 public struct Problem: Decodable, Sendable, Identifiable {
+    /// Absolute path of the indexed folder this row belongs to.
+    public let folder: String
     public let path: String
     public let status: String
     public let reason: String?
 
     public var id: String { path }
+}
+
+/// An explicit retry pass over files already recorded as problems. Never used
+/// by the automatic/background reindex, which leaves problems untouched.
+public enum ProblemRetry: String, Sendable {
+    case all
+    case failed
+    case skipped
 }
 
 public struct IndexEvent: Decodable, Sendable {

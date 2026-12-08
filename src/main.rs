@@ -79,6 +79,24 @@ enum Command {
         /// Don't re-process files currently listed as problems (skipped/error).
         #[arg(long)]
         skip_problems: bool,
+        /// Retry every file currently skipped or in error.
+        #[arg(
+            long,
+            conflicts_with_all = ["skip_problems", "only_failed", "only_skipped"]
+        )]
+        only_problems: bool,
+        /// Retry only files whose extraction failed.
+        #[arg(
+            long,
+            conflicts_with_all = ["skip_problems", "only_problems", "only_skipped"]
+        )]
+        only_failed: bool,
+        /// Retry only files that were skipped (iCloud, Speech, no text, permissions).
+        #[arg(
+            long,
+            conflicts_with_all = ["skip_problems", "only_problems", "only_failed"]
+        )]
+        only_skipped: bool,
         /// Exclude paths matching a glob (repeatable). Merged with `.findsideignore`.
         #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
@@ -211,12 +229,24 @@ fn run() -> Result<()> {
             video_frame_interval,
             max_video_frames,
             skip_problems,
+            only_problems,
+            only_failed,
+            only_skipped,
             exclude,
             json,
         } => {
             let folder = match folder {
                 Some(folder) => folder,
                 None => macos::picker::choose_folder()?.context("no folder selected")?,
+            };
+            let problem_filter = if only_failed {
+                index::ProblemFilter::Errors
+            } else if only_skipped {
+                index::ProblemFilter::Skipped
+            } else if only_problems {
+                index::ProblemFilter::All
+            } else {
+                index::ProblemFilter::None
             };
             let db = index::Db::open(&db_path)?;
             let options = index::Options {
@@ -228,6 +258,7 @@ fn run() -> Result<()> {
                 max_video_frames,
                 skip_problems,
                 exclude_patterns: exclude,
+                only_problems: problem_filter,
             };
 
             if json {
@@ -583,6 +614,7 @@ fn print_status(
                     .iter()
                     .map(|problem| {
                         serde_json::json!({
+                            "folder": problem.folder,
                             "path": problem.path.display().to_string(),
                             "status": problem.status.as_str(),
                             "reason": problem.reason.as_deref(),

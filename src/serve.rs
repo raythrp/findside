@@ -212,6 +212,16 @@ fn start_index_folder(
                     .collect()
             })
             .unwrap_or_default(),
+        only_problems: match params
+            .get("retryProblems")
+            .and_then(Value::as_str)
+            .unwrap_or("none")
+        {
+            "all" => index::ProblemFilter::All,
+            "failed" | "error" | "errors" => index::ProblemFilter::Errors,
+            "skipped" => index::ProblemFilter::Skipped,
+            _ => index::ProblemFilter::None,
+        },
     };
 
     let cancel_clone = cancel.clone();
@@ -405,6 +415,7 @@ fn do_status(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
         "files": {"total": stats.files, "indexed": stats.indexed, "skipped": stats.skipped, "errors": stats.errors},
         "segments": stats.segments,
         "problems": problems.iter().map(|p| json!({
+            "folder": &p.folder,
             "path": p.path.display().to_string(),
             "status": match p.status { Status::Indexed => "indexed", Status::Skipped => "skipped", Status::Error => "error" },
             "reason": p.reason,

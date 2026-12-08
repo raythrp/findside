@@ -65,6 +65,8 @@ struct IndexingState: Identifiable {
     let id = UUID()
     let folder: URL
     var phase: Phase = .running
+    /// Set for an explicit Retry pass over problem rows; nil for a normal pass.
+    var retry: ProblemRetry?
     let startedAt = Date()
     var total = 0
     var done = 0
@@ -104,12 +106,13 @@ struct IndexingState: Identifiable {
     }
 
     var title: String {
-        switch phase {
-        case .running: "Indexing \(folder.lastPathComponent)"
-        case .paused: "Paused indexing \(folder.lastPathComponent)"
-        case .finished: "Finished indexing \(folder.lastPathComponent)"
-        case .failed: "Indexing failed"
-        case .cancelled: "Indexing cancelled"
+        let action = retry == nil ? "Indexing" : "Retrying"
+        return switch phase {
+        case .running: "\(action) \(folder.lastPathComponent)"
+        case .paused: "Paused \(action.lowercased()) \(folder.lastPathComponent)"
+        case .finished: "Finished \(action.lowercased()) \(folder.lastPathComponent)"
+        case .failed: retry == nil ? "Indexing failed" : "Retry failed"
+        case .cancelled: retry == nil ? "Indexing cancelled" : "Retry cancelled"
         }
     }
 }
@@ -240,6 +243,24 @@ final class AppModel: ObservableObject {
 
     var indexingFolders: [IndexingState] {
         indexingStates.values.sorted { $0.folder.path < $1.folder.path }
+    }
+
+    /// True while an explicit Retry pass is still running.
+    var isRetryingProblems: Bool {
+        indexingStates.values.contains { $0.retry != nil && $0.phase.isRunning }
+    }
+
+    /// Problems currently loaded from `status`, split by kind.
+    var problemRows: [Problem] {
+        status?.problems ?? []
+    }
+
+    var failedProblemCount: Int {
+        problemRows.count { $0.status == "error" }
+    }
+
+    var skippedProblemCount: Int {
+        problemRows.count { $0.status == "skipped" }
     }
 
     /// Switch the progress bar to another folder indexing in the background.
@@ -498,6 +519,70 @@ final class AppModel: ObservableObject {
         Task { await refreshStatus() }
     }
 
+    // MARK: - Retry problems
+
+    /// Start an explicit retry over every folder that still has matching
+    /// problems. This is the only caller that sets a retry filter: the normal
+    /// and background passes keep problem rows untouched.
+    func retryProblems(_ retry: ProblemRetry) {
+        guard engine != nil || persistentEngine != nil else {
+            alert = AlertState(title: "Engine unavailable", message: engineError ?? "")
+            return
+        }
+        guard !isLoadingStatus else { return }
+
+        let matching = problemRows.filter { problem in
+            switch retry {
+            case .all: true
+            case .failed: problem.status == "error"
+            case .skipped: problem.status == "skipped"
+            }
+        }
+        let folders = Set(matching.map(\.folder))
+        guard !folders.isEmpty else {
+            let message = switch retry {
+            case .all: "There are no skipped or failed files in the index."
+            case .failed: "There are no failed files in the index."
+            case .skipped: "There are no skipped files in the index."
+            }
+            alert = AlertState(title: "Nothing to retry", message: message)
+            return
+        }
+
+        var skippedBusy = false
+        for folderPath in folders.sorted() {
+            let folder = URL(fileURLWithPath: folderPath)
+            let key = folder.standardizedFileURL.path
+            if let state = indexingStates[key], state.phase.isRunning || state.phase.isPaused {
+                skippedBusy = true
+                continue
+            }
+            startRetry(folder: folder, retry: retry)
+        }
+
+        if skippedBusy {
+            alert = AlertState(
+                title: "Some folders are busy",
+                message: "Retry started for the other folders. Finish or pause the current index run before retrying the rest."
+            )
+        }
+    }
+
+    /// Run one folder's retry pass, reusing the progress bar. A retry never
+    /// prunes or marks the folder fully indexed; it only revisits problem rows.
+    private func startRetry(folder: URL, retry: ProblemRetry) {
+        let standardized = folder.standardizedFileURL
+        let key = standardized.path
+
+        var state = IndexingState(folder: standardized)
+        state.retry = retry
+        state.phase = .running
+        indexingStates[key] = state
+        displayedIndexingKey = key
+        indexing = state
+        startIndexTask(folder: standardized, key: key, retry: retry)
+    }
+
     /// Re-index every added folder in the background on app reopen.
     ///
     /// Incremental only: no `--force`. Unchanged files (same size + nanosecond
@@ -716,6 +801,7 @@ final class AppModel: ObservableObject {
     private func consumeIndex(
         folder: URL,
         skipProblems: Bool,
+        retry: ProblemRetry? = nil,
         onEvent: (IndexEvent) -> Void
     ) async throws {
         if let persistentEngine {
@@ -724,7 +810,8 @@ final class AppModel: ObservableObject {
                     folder: folder,
                     allowNetwork: false,
                     skipProblems: skipProblems,
-                    excludePatterns: excludePatterns
+                    excludePatterns: excludePatterns,
+                    retry: retry
                 ) {
                     if Task.isCancelled { throw CancellationError() }
                     onEvent(event)
@@ -747,7 +834,8 @@ final class AppModel: ObservableObject {
             folder: folder,
             allowNetwork: false,
             skipProblems: skipProblems,
-            excludePatterns: excludePatterns
+            excludePatterns: excludePatterns,
+            retry: retry
         ) {
             if Task.isCancelled { throw CancellationError() }
             onEvent(event)
@@ -755,7 +843,7 @@ final class AppModel: ObservableObject {
         if Task.isCancelled { throw CancellationError() }
     }
 
-    private func startIndexTask(folder: URL, key: String) {
+    private func startIndexTask(folder: URL, key: String, retry: ProblemRetry? = nil) {
         // Cancel and invalidate any previous run for this folder. Its completion
         // handler checks the run id and won't touch the new state.
         indexRuns[key] = nil
@@ -767,7 +855,11 @@ final class AppModel: ObservableObject {
         indexTasks[key] = Task { [weak self] in
             guard let self else { return }
             do {
-                try await consumeIndex(folder: folder, skipProblems: true) { event in
+                try await consumeIndex(
+                    folder: folder,
+                    skipProblems: retry == nil,
+                    retry: retry
+                ) { event in
                     self.apply(event, folderKey: key)
                 }
                 self.finishIndexRun(
@@ -926,8 +1018,8 @@ final class AppModel: ObservableObject {
         indexing = resumed
 
         // Preserve done/total. Incremental only (no force); unchanged/problem
-        // skipped; can't freeze mid-file.
-        startIndexTask(folder: current.folder, key: key)
+        // skipped; can't freeze mid-file. A paused retry resumes as a retry.
+        startIndexTask(folder: current.folder, key: key, retry: current.retry)
     }
 
     func cancelIndexing() { pauseIndexing() }

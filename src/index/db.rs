@@ -203,6 +203,9 @@ pub struct RemovedFolder {
 }
 
 pub struct Problem {
+    /// Absolute path of the indexed folder this row belongs to.
+    pub folder: String,
+    /// Absolute path of the file (folder joined with the relative path).
     pub path: std::path::PathBuf,
     pub status: Status,
     pub reason: Option<String>,
@@ -559,6 +562,25 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Relative paths currently recorded as problems. Used by an explicit
+    /// retry pass; a normal pass never asks for this.
+    pub fn problem_paths(
+        &self,
+        folder_id: i64,
+        filter: super::ProblemFilter,
+    ) -> Result<Vec<String>> {
+        let clause = match filter {
+            super::ProblemFilter::None => return Ok(Vec::new()),
+            super::ProblemFilter::All => "status <> 'indexed'",
+            super::ProblemFilter::Errors => "status = 'error'",
+            super::ProblemFilter::Skipped => "status = 'skipped'",
+        };
+        let sql = format!("SELECT path FROM files WHERE folder_id = ?1 AND {clause} ORDER BY path");
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map([folder_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Files that could not be indexed, with errors first.
     pub fn problems(&self, limit: usize) -> Result<Vec<Problem>> {
         let mut statement = self.conn.prepare(
@@ -584,6 +606,7 @@ impl Db {
             let (folder, relative, status, reason) = row?;
             problems.push(Problem {
                 path: std::path::Path::new(&folder).join(relative),
+                folder,
                 status: Status::from_str(&status),
                 reason,
             });

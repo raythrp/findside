@@ -99,11 +99,19 @@ first:
   The walk continues, and because the run was not clean, missing files are not pruned.
 - An **evicted iCloud file** appears on disk as a hidden `.<name>.icloud` stub. It is recorded as
   skipped with a “not downloaded” reason instead of vanishing from the index; download it in Finder
-  and re-run `index` to pick up the contents.
-- A **corrupt or unreadable file** is recorded as an error with the framework's message and retried
-  on the next run. One bad PDF, image, or media container never aborts the run.
+  and the next pass sees the real file.
+- A **corrupt or unreadable file** is recorded as an error with the framework's message. Automatic
+  and background passes leave problem rows alone; fix the file, then use **Retry Failed** in the
+  Problems sheet (or `index --only-failed`). One bad PDF, image, or media container never aborts the
+  run.
 - Media is **skipped** with one shared reason when Speech recognition is unavailable, rather than
   retried once per file.
+
+Normal and automatic reindex passes never retry problem rows: unchanged files are skipped, and
+skipped/errored files stay exactly as recorded. Retrying is always an explicit action, either the
+**Retry Problems**, **Retry Failed**, or **Retry Skipped** buttons in the app or a matching CLI flag.
+A retry only visits the selected problem rows in folders that have them; it does not walk, prune,
+or mark the rest of the folder as freshly indexed.
 
 `fixtures/generated/corrupt.*` exercises these paths; those files are expected to show up as
 errors or skips in `make test-samples`, not as regressions.
@@ -132,6 +140,9 @@ findside index --force              # ignore size/mtime and re-extract
 findside index --exclude '*.log' --exclude node_modules/
 findside status                     # folders, file counts, index size
 findside status --problems          # skipped and failed files, with reasons
+findside index --only-problems      # retry every skipped/errored row
+findside index --only-failed        # retry only extraction errors
+findside index --only-skipped       # retry only skipped rows
 
 findside search "quarterly report"                    # ranked hits with snippets
 findside search "type:pdf after:2025-01-01 invoice"   # filters plus terms

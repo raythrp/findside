@@ -72,6 +72,23 @@ final class PersistentEngineTests: XCTestCase {
         XCTAssertEqual(events.last?.indexed, 2)
     }
 
+    func testRetryFilterIsForwardedToTheDaemon() async throws {
+        let engine = try PersistentEngine(cliURL: cliURL)
+        var events: [IndexEvent] = []
+
+        for try await event in await engine.indexFolder(
+            folder: URL(fileURLWithPath: "/tmp/docs"),
+            retry: .skipped
+        ) {
+            events.append(event)
+        }
+
+        // The scripted daemon answers `retryProblems: skipped` with a distinct
+        // count, proving the filter crossed the NDJSON boundary.
+        XCTAssertEqual(events.last?.event, "done")
+        XCTAssertEqual(events.last?.indexed, 99)
+    }
+
     func testDaemonExitFailsPendingRequestInsteadOfHanging() async throws {
         let exited = tempDir.appendingPathComponent("exits-immediately")
         try "#!/bin/sh\nexit 0\n".write(to: exited, atomically: true, encoding: .utf8)
@@ -107,6 +124,11 @@ final class PersistentEngineTests: XCTestCase {
               ;;
             *'"method":"search"'*)
               printf '{"id":%s,"result":{"query":"alpha","count":1,"elapsed_ms":3,"results":[{"path":"/tmp/docs/a.txt","name":"a.txt","kind":"text","modified":"2026-01-01","match":"content","snippet":"alpha","name_highlight":"a.txt","score":-1}]}}\n' "$id"
+              ;;
+            *'"retryProblems":"skipped"'*)
+              printf '{"id":%s,"event":"start","data":{"index":"/tmp/index.sqlite","folder":"/tmp/docs"}}\n' "$id"
+              printf '{"id":%s,"event":"done","data":{"indexed":99,"unchanged":0,"skipped":0,"placeholders":0,"errors":0,"removed":0,"discovered":99,"segments":0,"chars":0,"duration_ms":1}}\n' "$id"
+              printf '{"id":%s,"result":{"indexed":99,"unchanged":0,"skipped":0,"errors":0,"removed":0,"discovered":99,"segments":0,"chars":0,"duration_ms":1}}\n' "$id"
               ;;
             *'"method":"indexFolder"'*)
               printf '{"id":%s,"event":"start","data":{"index":"/tmp/index.sqlite","folder":"/tmp/docs"}}\n' "$id"

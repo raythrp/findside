@@ -123,7 +123,8 @@ public struct Engine: Sendable {
         folder: URL,
         allowNetwork: Bool,
         skipProblems: Bool = false,
-        excludePatterns: [String] = []
+        excludePatterns: [String] = [],
+        retry: ProblemRetry? = nil
     ) -> AsyncThrowingStream<IndexEvent, Error> {
         let cliURL = self.cliURL
         let global = globalArguments
@@ -131,8 +132,16 @@ public struct Engine: Sendable {
         if allowNetwork {
             arguments.append("--allow-network")
         }
-        if skipProblems {
+        if skipProblems, retry == nil {
             arguments.append("--skip-problems")
+        }
+        if let retry {
+            let flag = switch retry {
+            case .all: "--only-problems"
+            case .failed: "--only-failed"
+            case .skipped: "--only-skipped"
+            }
+            arguments.append(flag)
         }
         arguments += excludeArguments(excludePatterns)
 

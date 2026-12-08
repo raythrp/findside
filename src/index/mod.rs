@@ -27,6 +27,20 @@ pub fn default_db_path() -> Result<PathBuf> {
     Ok(base.join("Findside").join("index.sqlite"))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProblemFilter {
+    /// Normal pass: process every discovered file.
+    #[default]
+    None,
+    /// Retry every row currently skipped or in error.
+    All,
+    /// Retry only rows whose extraction failed.
+    Errors,
+    /// Retry only rows that were skipped (iCloud, Speech, no text, permissions).
+    Skipped,
+}
+
+#[derive(Clone)]
 pub struct Options {
     pub folder: PathBuf,
     pub allow_network: bool,
@@ -38,6 +52,9 @@ pub struct Options {
     pub skip_problems: bool,
     /// App-level exclusion globs, applied before `.findsideignore`.
     pub exclude_patterns: Vec<String>,
+    /// Explicit retry mode. Overrides `skip_problems`; never used by the
+    /// automatic/background reindex.
+    pub only_problems: ProblemFilter,
 }
 
 #[derive(Default)]
@@ -226,20 +243,40 @@ pub fn run_with_cancel(
         scan.errors.push((path, message));
     }
 
+    // An explicit retry pass only looks at rows already recorded as problems.
+    // Unknown files, healthy rows, and pruning are deliberately left alone so
+    // a retry cannot delete or reindex the rest of the folder.
+    let retrying = options.only_problems != ProblemFilter::None;
+    let problem_paths: Option<HashSet<String>> = if retrying {
+        Some(
+            db.problem_paths(folder_id, options.only_problems)?
+                .into_iter()
+                .collect(),
+        )
+    } else {
+        None
+    };
+
     for (path, message) in &scan.errors {
         progress(Progress::Error {
             path: path.display().to_string(),
             message: message.clone(),
         });
     }
-    progress(Progress::Discovered {
-        total: scan.files.len(),
-    });
+    let candidates: Vec<&scan::Candidate> = match &problem_paths {
+        Some(paths) => scan
+            .files
+            .iter()
+            .filter(|file| paths.contains(file.relative.to_string_lossy().as_ref()))
+            .collect(),
+        None => scan.files.iter().collect(),
+    };
+    let total = candidates.len();
+    progress(Progress::Discovered { total });
 
-    let total = scan.files.len();
     let mut seen = HashSet::with_capacity(total);
     let mut summary = Summary {
-        errors: scan.errors.len(),
+        errors: if retrying { 0 } else { scan.errors.len() },
         excluded: scan.excluded,
         ..Summary::default()
     };
@@ -248,6 +285,11 @@ pub fn run_with_cancel(
     // shows up in `status --problems` instead of vanishing from the index.
     for placeholder in &scan.placeholders {
         let relative = placeholder.relative.to_string_lossy().into_owned();
+        if let Some(paths) = &problem_paths
+            && !paths.contains(&relative)
+        {
+            continue;
+        }
         seen.insert(relative.clone());
         db.record_status(
             folder_id,
@@ -267,7 +309,7 @@ pub fn run_with_cancel(
     let mut media_checked = false;
     let mut media_reason: Option<String> = None;
 
-    for (index, file) in scan.files.iter().enumerate() {
+    for (index, file) in candidates.iter().enumerate() {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             summary.cancelled = true;
             break;
@@ -285,8 +327,10 @@ pub fn run_with_cancel(
         let state = db.file_state(folder_id, &relative)?;
 
         // When requested, leave files that are already listed as problems
-        // (skipped/error) untouched instead of re-processing them.
-        if options.skip_problems
+        // (skipped/error) untouched instead of re-processing them. An explicit
+        // retry is the one path that opts back in.
+        if !retrying
+            && options.skip_problems
             && state
                 .as_ref()
                 .is_some_and(|state| state.status != Status::Indexed)
@@ -375,8 +419,9 @@ pub fn run_with_cancel(
     }
 
     // Only prune when the walk completed cleanly: an unreadable directory must
-    // not look like a mass deletion.
-    if scan.errors.is_empty() && !summary.cancelled {
+    // not look like a mass deletion. A retry pass sees only problem rows, so it
+    // must never prune healthy files it intentionally did not visit.
+    if !retrying && scan.errors.is_empty() && !summary.cancelled {
         for (path, id) in db.folder_files(folder_id)? {
             if !seen.contains(&path) {
                 db.delete_file(id)?;
@@ -386,7 +431,8 @@ pub fn run_with_cancel(
         }
     }
 
-    if !summary.cancelled {
+    // A retry is not a full folder pass; keep the previous last-indexed time.
+    if !retrying && !summary.cancelled {
         db.mark_folder_indexed(folder_id, now())?;
     }
     summary.duration = started.elapsed();
@@ -449,6 +495,7 @@ mod tests {
             max_video_frames: 600,
             skip_problems: false,
             exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
         };
         let mut ignore = |_: Progress| {};
 
@@ -495,6 +542,7 @@ mod tests {
             max_video_frames: 600,
             skip_problems: false,
             exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
         };
         let mut ignore = |_: Progress| {};
 
@@ -541,6 +589,7 @@ mod tests {
             max_video_frames: 600,
             skip_problems: false,
             exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
         };
         let mut ignore = |_: Progress| {};
 
@@ -588,6 +637,7 @@ mod tests {
             max_video_frames: 600,
             skip_problems: false,
             exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
         };
 
         // Cancel as soon as the third file has been reported. Committed files
@@ -637,6 +687,7 @@ mod tests {
             max_video_frames: 600,
             skip_problems: false,
             exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
         };
         let mut ignore = |_: Progress| {};
 
@@ -671,5 +722,98 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].path.ends_with("broken.txt"));
         assert_eq!(problems[0].status, Status::Error);
+    }
+
+    #[test]
+    fn retry_filters_visit_only_the_requested_problems() {
+        let temp = TempDir::new();
+        let folder = temp.0.join("documents");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("ok.txt"), "alpha").unwrap();
+        fs::write(folder.join("broken.txt"), "beta").unwrap();
+        fs::write(folder.join("skipped.txt"), "gamma").unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let canonical = fs::canonicalize(&folder).unwrap();
+        let folder_id = db.upsert_folder(canonical.to_str().unwrap()).unwrap();
+        let base = Options {
+            folder: folder.clone(),
+            allow_network: false,
+            force: false,
+            video_frames: true,
+            video_frame_interval: 2.0,
+            max_video_frames: 600,
+            skip_problems: false,
+            exclude_patterns: Vec::new(),
+            only_problems: ProblemFilter::None,
+        };
+        let mut ignore = |_: Progress| {};
+        run(&db, &base, &mut ignore).unwrap();
+
+        db.record_status(
+            folder_id,
+            "broken.txt",
+            Kind::Text,
+            4,
+            1,
+            Status::Error,
+            Some("boom"),
+        )
+        .unwrap();
+        db.record_status(
+            folder_id,
+            "skipped.txt",
+            Kind::Text,
+            5,
+            1,
+            Status::Skipped,
+            Some("no extractable text"),
+        )
+        .unwrap();
+
+        // A file that was never indexed is not a problem, so a retry must not
+        // discover it even though a normal pass would.
+        fs::write(folder.join("later.txt"), "delta").unwrap();
+
+        // Retry failed files only: broken.txt is re-extracted, the skipped row
+        // and the never-indexed file are left alone.
+        let failed = Options {
+            only_problems: ProblemFilter::Errors,
+            ..base.clone()
+        };
+        let summary = run(&db, &failed, &mut ignore).unwrap();
+        assert_eq!(summary.discovered, 1);
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(summary.removed, 0);
+        let problems = db.problems(10).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].path.ends_with("skipped.txt"));
+        assert_eq!(problems[0].status, Status::Skipped);
+
+        // Retry skipped files only: the remaining row is re-extracted.
+        let skipped = Options {
+            only_problems: ProblemFilter::Skipped,
+            ..base.clone()
+        };
+        let summary = run(&db, &skipped, &mut ignore).unwrap();
+        assert_eq!(summary.discovered, 1);
+        assert_eq!(summary.indexed, 1);
+        assert!(db.problems(10).unwrap().is_empty());
+
+        // With no problems left, "all" is a no-op; it still must not prune or
+        // index the untracked file.
+        let all = Options {
+            only_problems: ProblemFilter::All,
+            ..base.clone()
+        };
+        let summary = run(&db, &all, &mut ignore).unwrap();
+        assert_eq!(summary.discovered, 0);
+        assert_eq!(summary.removed, 0);
+        assert_eq!(db.stats().unwrap().files, 3, "later.txt stays unknown");
+
+        // A normal pass still picks up the new file.
+        let summary = run(&db, &base, &mut ignore).unwrap();
+        assert_eq!(summary.indexed, 1);
+        assert_eq!(db.stats().unwrap().files, 4);
     }
 }

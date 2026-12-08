@@ -196,7 +196,8 @@ public actor PersistentEngine {
         allowNetwork: Bool = false,
         skipProblems: Bool = false,
         force: Bool = false,
-        excludePatterns: [String] = []
+        excludePatterns: [String] = [],
+        retry: ProblemRetry? = nil
     ) -> AsyncThrowingStream<IndexEvent, Error> {
         // Allocate before returning so cancellation can target this request
         // even if it happens before the stream starts.
@@ -222,6 +223,7 @@ public actor PersistentEngine {
                     skipProblems: skipProblems,
                     force: force,
                     excludePatterns: excludePatterns,
+                    retry: retry,
                     continuation: continuation
                 )
             }
@@ -235,6 +237,7 @@ public actor PersistentEngine {
         skipProblems: Bool,
         force: Bool,
         excludePatterns: [String],
+        retry: ProblemRetry?,
         continuation: AsyncThrowingStream<IndexEvent, Error>.Continuation
     ) async {
         guard !stopped else {
@@ -255,6 +258,7 @@ public actor PersistentEngine {
             "skipProblems": skipProblems,
             "force": force,
             "excludePatterns": excludePatterns,
+            "retryProblems": retry?.rawValue ?? "none",
         ]
         do {
             try write(id: id, method: "indexFolder", params: params)

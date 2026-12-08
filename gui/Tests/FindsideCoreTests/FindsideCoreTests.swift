@@ -82,6 +82,22 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertTrue(status.problems.isEmpty)
     }
 
+    func testDecodesProblemsWithTheirFolder() throws {
+        let json = """
+            {"index":"/tmp/index.sqlite","exists":true,
+             "files":{"total":2,"indexed":1,"skipped":1,"errors":0},
+             "problems":[
+               {"folder":"/tmp/docs","path":"/tmp/docs/stub.pdf.icloud",
+                "status":"skipped","reason":"not downloaded"}
+             ]}
+            """
+        let status = try JSONDecoder().decode(StatusResponse.self, from: Data(json.utf8))
+        let problem = try XCTUnwrap(status.problems.first)
+        XCTAssertEqual(problem.folder, "/tmp/docs")
+        XCTAssertEqual(problem.status, "skipped")
+        XCTAssertEqual(status.files.problemCount, 1)
+    }
+
     func testDecodesIndexLifecycleEvents() throws {
         let decoder = JSONDecoder()
         let start = try decoder.decode(

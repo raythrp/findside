@@ -381,3 +381,85 @@ fn add_folder_acknowledges_immediately_and_finishes_in_background() {
     let (_, status) = daemon.wait(id);
     assert_eq!(status["result"]["files"]["total"], 2);
 }
+
+#[test]
+fn retry_problems_is_explicit_and_scoped() {
+    let temp = TempDir::new("retry");
+    let folder = temp.path().join("documents");
+    fs::create_dir_all(&folder).unwrap();
+    write_text(&folder, "ok.txt", "alpha keep");
+    // Empty text is recorded as skipped, not silently dropped.
+    write_text(&folder, "empty.txt", "");
+
+    let mut daemon = Daemon::start(&temp.path().join("index.sqlite"));
+    let id = daemon.request(
+        "indexFolder",
+        json!({"folder": folder, "allowNetwork": false, "skipProblems": false}),
+    );
+    let (_, result) = daemon.wait(id);
+    assert_eq!(result["result"]["indexed"], 1, "result: {result}");
+    assert_eq!(result["result"]["skipped"], 1, "result: {result}");
+
+    let id = daemon.request("status", json!({"problems": true}));
+    let (_, status) = daemon.wait(id);
+    let problems = status["result"]["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "status: {status}");
+    assert_eq!(problems[0]["status"], "skipped");
+    assert_eq!(
+        problems[0]["folder"],
+        json!(fs::canonicalize(&folder).unwrap().to_string_lossy()),
+        "problems carry their folder"
+    );
+
+    // A file that appears after the first pass is not a problem; a retry must
+    // not quietly index it.
+    write_text(&folder, "later.txt", "delta later");
+    // Give the skipped file real content so the retry can succeed.
+    write_text(&folder, "empty.txt", "beta retried");
+
+    let id = daemon.request(
+        "indexFolder",
+        json!({
+            "folder": folder,
+            "allowNetwork": false,
+            "skipProblems": false,
+            "retryProblems": "skipped",
+        }),
+    );
+    let (_, retry) = daemon.wait(id);
+    assert_eq!(retry["result"]["discovered"], 1, "retry: {retry}");
+    assert_eq!(retry["result"]["indexed"], 1, "retry: {retry}");
+    assert_eq!(retry["result"]["removed"], 0, "retry: {retry}");
+
+    let id = daemon.request(
+        "search",
+        json!({"query": "delta", "limit": 20, "prefixLast": true}),
+    );
+    let (_, search) = daemon.wait(id);
+    assert_eq!(search["result"]["count"], 0, "later.txt was not indexed");
+
+    // Retrying failures finds nothing; retrying skipped finds nothing now too.
+    let id = daemon.request(
+        "indexFolder",
+        json!({
+            "folder": folder,
+            "allowNetwork": false,
+            "skipProblems": false,
+            "retryProblems": "failed",
+        }),
+    );
+    let (_, failed) = daemon.wait(id);
+    assert_eq!(failed["result"]["discovered"], 0, "failed: {failed}");
+
+    let id = daemon.request("status", json!({"problems": true}));
+    let (_, status) = daemon.wait(id);
+    assert!(status["result"]["problems"].as_array().unwrap().is_empty());
+
+    // A normal pass (no retry) picks up the new file.
+    let id = daemon.request(
+        "indexFolder",
+        json!({"folder": folder, "allowNetwork": false, "skipProblems": true}),
+    );
+    let (_, normal) = daemon.wait(id);
+    assert_eq!(normal["result"]["indexed"], 1, "normal: {normal}");
+}

@@ -254,7 +254,7 @@ struct ProblemsSheet: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
                 if let status = model.status {
                     Text(
                         "\(status.files.skipped.formatted()) skipped · "
@@ -263,7 +263,20 @@ struct ProblemsSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
+                if model.isRetryingProblems {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Retrying…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
+                Button("Retry Problems") { model.retryProblems(.all) }
+                    .disabled(model.problemRows.isEmpty || model.isRetryingProblems)
+                Button("Retry Failed") { model.retryProblems(.failed) }
+                    .disabled(model.failedProblemCount == 0 || model.isRetryingProblems)
+                Button("Retry Skipped") { model.retryProblems(.skipped) }
+                    .disabled(model.skippedProblemCount == 0 || model.isRetryingProblems)
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }

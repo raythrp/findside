@@ -311,3 +311,24 @@ or a new dependency. Pruning at the directory level is what keeps `node_modules`
 negated file cannot be rescued if its parent directory was already pruned. Patterns are
 case-insensitive, matching the usual macOS volume. There is no persistent count of excluded files;
 `status` reports the effective rules and each run reports how many entries were skipped.
+
+## ADR-21: Problem retries are explicit, filtered passes
+
+**Decision.** Problem rows (`skipped` or `error`) are retried only by an explicit user action:
+**Retry Problems**, **Retry Failed**, or **Retry Skipped** in the app, or
+`index --only-problems`, `--only-failed`, `--only-skipped`. The pass reads the selected relative
+paths from the database, filters the scan to exactly those rows, and visits nothing else. It does
+not prune missing rows and does not update the folder's last-indexed timestamp. Normal and
+background passes keep `skip_problems` on, so they never revisit a recorded problem. `status
+--problems` reports each row with its owning folder so the app can group retries per folder.
+
+**Why.** Automatic retries would reintroduce the cost and noise that made `skip_problems` useful:
+an evicted iCloud stub or a denied permission would be re-attempted on every app launch, and a
+corrupt PDF would fail forever. Separating "never retry" from "retry only these rows" keeps the
+background pass cheap while giving the user a deliberate repair action. Scoping to problem rows
+also means retrying cannot accidentally index a new file or delete a healthy row.
+
+**Cost.** A retry cannot discover files that were never recorded, and it cannot fix a skip whose
+cause has not changed. The UI must reload `status` to see the new result. Retry buttons are per
+run, not queued: if a folder is already indexing, that folder is skipped with a note. The CLI
+exposes the same three filters, which are mutually exclusive with `--skip-problems`.
