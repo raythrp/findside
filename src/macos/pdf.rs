@@ -16,17 +16,6 @@ pub struct Page {
 }
 
 pub fn extract(path: &Path) -> Result<Vec<Page>> {
-    extract_inner(path, false)
-}
-
-/// Rendered DOCX can contain native Word text *and* embedded images on the
-/// same page. Check every rendered page for additional image text, retaining
-/// PDFKit text and appending newly recognized lines.
-pub fn extract_all_pages_with_ocr(path: &Path) -> Result<Vec<Page>> {
-    extract_inner(path, true)
-}
-
-fn extract_inner(path: &Path, include_ocr_on_text_pages: bool) -> Result<Vec<Page>> {
     autoreleasepool(|_| {
         let url = file_url(path)?;
 
@@ -58,20 +47,17 @@ fn extract_inner(path: &Path, include_ocr_on_text_pages: bool) -> Result<Vec<Pag
 
             // Scanned pages have no PDFKit text layer. Render only those
             // pages and reuse Findside's on-device Vision OCR fallback.
-            // Rendered DOCX can request OCR on text pages too, for images
-            // alongside native Word text.
-            if text.trim().is_empty() || include_ocr_on_text_pages {
+            if text.trim().is_empty() {
                 let image = render_page_image(&page)
                     .with_context(|| format!("could not render PDF page {}", index + 1))?;
                 if let Some(image) = image {
                     let lines = crate::macos::ocr::recognize_image(&image)
                         .with_context(|| format!("could not OCR PDF page {}", index + 1))?;
-                    let ocr_lines = lines.into_iter().map(|line| line.text).collect::<Vec<_>>();
-                    if text.trim().is_empty() {
-                        text = ocr_lines.join("\n");
-                    } else {
-                        append_new_ocr_lines(&mut text, ocr_lines);
-                    }
+                    text = lines
+                        .into_iter()
+                        .map(|line| line.text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 }
             }
 
@@ -82,23 +68,10 @@ fn extract_inner(path: &Path, include_ocr_on_text_pages: bool) -> Result<Vec<Pag
     })
 }
 
-fn append_new_ocr_lines(text: &mut String, ocr_lines: Vec<String>) {
-    for line in ocr_lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || text.contains(trimmed) {
-            continue;
-        }
-        if !text.ends_with('\n') && !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(trimmed);
-    }
-}
-
 const PDF_OCR_DPI: f64 = 200.0;
 const PDF_OCR_MAX_DIMENSION_PX: usize = 5_000;
 
-/// Render one PDF page at a bounded OCR-friendly resolution.
+/// Render one page-image PDF page at a bounded OCR-friendly resolution.
 fn render_page_image(page: &PDFPage) -> Result<Option<CFRetained<CGImage>>> {
     let display_box = PDFDisplayBox::CropBox;
     // SAFETY: `page` is live and `display_box` is a valid PDFKit box.
@@ -171,24 +144,6 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rendered_docx_appends_only_new_ocr_lines() {
-        let mut text = "Native heading\nFindside native".to_string();
-        append_new_ocr_lines(
-            &mut text,
-            vec![
-                "Findside native".to_string(),
-                "  ".to_string(),
-                "Findside scanned image needle".to_string(),
-                "Findside scanned image needle".to_string(),
-            ],
-        );
-        assert_eq!(
-            text,
-            "Native heading\nFindside native\nFindside scanned image needle"
-        );
-    }
 
     #[test]
     fn image_only_pdf_pages_use_on_device_ocr() {

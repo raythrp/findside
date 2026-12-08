@@ -211,24 +211,22 @@ A content match carries a `source_location` saying where inside the file it came
 | File kind | Location |
 |---|---|
 | PDF | `page N` (1-based page number; PDFKit text or on-device OCR for image-only pages) |
-| `.docx` + Microsoft Word | `page N` (1-based **actual rendered page**; native + embedded-image content; scanned and mixed pages use OCR; requires local Word) |
-| `.docx` without rendered layout | `page N (approx.)` from AppKit form-feeds + `embedded image N` for recoverable embedded images; page accuracy is not guaranteed |
-| Other word documents (`.doc`, `.odt`, `.rtf`, `.wordml`, …) | `page N (approx.)` from AppKit form-feeds; rendered pagination is not verified |
+| `.docx` + other word documents (`.doc`, `.odt`, `.rtf`, `.wordml`, …) | `page N (approx.)` from AppKit form-feeds; `embedded image N` for recoverable embedded images; **no Microsoft Word or other external renderer required** |
+| `.docx` scanned + mixed images | native Word text retained; embedded PNG/JPEG/… images OCR'd; EMF-wrapped PDF payloads read natively; accurate rendered-page proof is not required |
 | Presentations (`.pptx`) | `slide N` (native slide number) |
 | Spreadsheets (`.xlsx`, `.xls`, `.ods`, …) | `SheetName, row N` (native sheet + 1-based row; blank rows still count) |
 | CSV / TSV | `Sheet1, row N` (native 1-based row; blank rows still count; quoted multi-line cells supported) |
 | Plain text, images, other documents | none |
 | Audio / video | `start` timestamp + `source` (`audio` / `screen`) instead |
 
-Filename-only matches have no `source_location`. **Accurate `.docx` pagination requires Microsoft
-Word on the Mac**; Findside renders a temporary copy to PDF and uses Word's actual rendered pages,
-not AppKit form-feed counts. Without Word, AppKit `page N (approx.)` remains a best effort and
-embedded images can still be OCR'd as `embedded image N`, but exact page proof is unavailable.
-Single-page documents show no `page 1` on approximate paths; rendered single-page `.docx` / PDF
-documents show `page 1`. Extraction produces one segment per rendered page, PDF page, Office page,
-slide, and non-empty spreadsheet, CSV, or TSV row; still, results are collapsed to one hit per file,
-showing the best matching location. This is schema v4; an existing index migrates in place, and
-documents are re-extracted once (extractor version bump) on the next indexing run.
+Filename-only matches have no `source_location`. AppKit form-feeds are best-effort `page N (approx.)`
+locations; `embedded image N` identifies an embedded image, not a rendered `page N`. Findside does
+not invoke Microsoft Word, `osascript`, external converters, or other apps. Single-page documents
+show no `page 1` on approximate paths; rendered PDF documents show `page 1`. Extraction produces
+one segment per PDF page, Office page, slide, embedded-image recovery, and non-empty spreadsheet,
+CSV, or TSV row; still, results are collapsed to one hit per file, showing the best matching
+location. This is schema v4; an existing index migrates in place, and documents are re-extracted
+once (extractor version bump) on the next indexing run.
 
 ## Performance
 

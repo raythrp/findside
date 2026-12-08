@@ -144,7 +144,17 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
         Kind::Pdf => {
             let pages = macos::pdf::extract(path)?;
             let count = pages.len();
-            let segments = pdf_pages_to_segments(pages);
+            let segments = pages
+                .into_iter()
+                .enumerate()
+                .filter(|(_, page)| !page.text.trim().is_empty())
+                .map(|(index, page)| Segment {
+                    start: None,
+                    source: None,
+                    source_location: Some(format!("page {}", index + 1)),
+                    text: page.text,
+                })
+                .collect();
             Ok(Extraction {
                 segments,
                 detail: Detail::Pdf { pages: count },
@@ -317,7 +327,7 @@ fn extract_word_processing(path: &Path) -> Result<Extraction> {
         .map(str::to_ascii_lowercase);
 
     if extension.as_deref() == Some("docx") {
-        extract_docx(path)
+        extract_docx_native(path)
     } else {
         let text = macos::office::read_word_processing(path)?;
         Ok(Extraction {
@@ -327,28 +337,7 @@ fn extract_word_processing(path: &Path) -> Result<Extraction> {
     }
 }
 
-fn extract_docx(path: &Path) -> Result<Extraction> {
-    match macos::docx_render::render_docx_to_pdf(path) {
-        Ok(Some(rendered)) => {
-            let pages = macos::pdf::extract_all_pages_with_ocr(&rendered.pdf_path)?;
-            return Ok(Extraction {
-                segments: pdf_pages_to_segments(pages),
-                detail: Detail::Plain,
-            });
-        }
-        Ok(None) => {}
-        Err(err) => {
-            eprintln!(
-                "findside: rendered DOCX extraction failed for {}; using approximate native + embedded-image extraction: {err:#}",
-                path.display()
-            );
-        }
-    }
-
-    extract_docx_fallback(path)
-}
-
-fn extract_docx_fallback(path: &Path) -> Result<Extraction> {
+fn extract_docx_native(path: &Path) -> Result<Extraction> {
     let mut segments = Vec::new();
     let mut first_error = None;
 
@@ -393,20 +382,6 @@ fn extract_docx_fallback(path: &Path) -> Result<Extraction> {
         segments,
         detail: Detail::Plain,
     })
-}
-
-fn pdf_pages_to_segments(pages: Vec<macos::pdf::Page>) -> Vec<Segment> {
-    pages
-        .into_iter()
-        .enumerate()
-        .filter(|(_, page)| !page.text.trim().is_empty())
-        .map(|(index, page)| Segment {
-            start: None,
-            source: None,
-            source_location: Some(format!("page {}", index + 1)),
-            text: page.text,
-        })
-        .collect()
 }
 
 /// AppKit form-feeds approximate rendered page boundaries. Do not claim they
@@ -541,9 +516,63 @@ mod tests {
             .iter()
             .find(|segment| !segment.text.trim().is_empty())
             .and_then(|segment| segment.source_location.as_deref());
-        assert!(
-            location == Some("page 1") || location == Some("embedded image 1"),
-            "source location: {location:?}"
+        assert_eq!(location, Some("embedded image 1"), "source location");
+    }
+
+    #[test]
+    fn mixed_docx_keeps_native_and_embedded_image_text() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/scanned-sample.docx");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let output = std::env::temp_dir().join(format!(
+            "findside-mixed-docx-{}-{nanos}.docx",
+            std::process::id()
+        ));
+        add_native_docx_paragraph(&source, &output, "Findside native mixed test needle");
+
+        let extraction = extract(&output, Kind::WordProcessing, &Options::default()).unwrap();
+        let text = extraction.joined_text();
+        let _ = std::fs::remove_file(&output);
+
+        assert!(text.contains("Findside native mixed test needle"), "{text}");
+        assert!(text.contains("Findside scanned PDF test needle"), "{text}");
+    }
+
+    fn add_native_docx_paragraph(source: &Path, output: &Path, native_text: &str) {
+        let input = std::fs::File::open(source).unwrap();
+        let mut archive = zip::ZipArchive::new(input).unwrap();
+        let output_file = std::fs::File::create(output).unwrap();
+        let mut writer = zip::ZipWriter::new(output_file);
+        let options = zip::write::SimpleFileOptions::default();
+
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+            if name == "word/document.xml" {
+                let mut document = String::from_utf8(bytes).unwrap();
+                let insertion = format!("<w:p><w:r><w:t>{native_text}</w:t></w:r></w:p>");
+                document = document.replacen("<w:body>", &format!("<w:body>{insertion}"), 1);
+                bytes = document.into_bytes();
+            }
+            writer.start_file(name, options).unwrap();
+            std::io::Write::write_all(&mut writer, &bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn docx_fallback_pages_are_marked_approximate() {
+        let segments = document_segments_approximate_pages("one\u{0C}two".to_string());
+        assert_eq!(
+            locations(&segments),
+            vec![
+                Some("page 1 (approx.)".to_string()),
+                Some("page 2 (approx.)".to_string()),
+            ]
         );
     }
 
@@ -616,30 +645,6 @@ mod tests {
             ]
         );
         assert_eq!(segments[1].text, "second page");
-    }
-
-    #[test]
-    fn docx_fallback_pages_are_marked_approximate() {
-        let segments = document_segments_approximate_pages("one\u{0C}two".to_string());
-        assert_eq!(
-            locations(&segments),
-            vec![
-                Some("page 1 (approx.)".to_string()),
-                Some("page 2 (approx.)".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn rendered_pdf_pages_keep_native_numbers_without_renumbering() {
-        let page = |text: &str| macos::pdf::Page {
-            text: text.to_string(),
-        };
-        let segments = pdf_pages_to_segments(vec![page("first"), page("   "), page("third")]);
-        assert_eq!(
-            locations(&segments),
-            vec![Some("page 1".to_string()), Some("page 3".to_string())]
-        );
     }
 
     #[test]

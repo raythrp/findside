@@ -1,20 +1,54 @@
-//! Native-free-pagination fallback for DOCX embedded images.
+//! Native DOCX embedded-image extraction and OCR.
 //!
-//! Word-rendered DOCX extraction remains preferred because it knows actual
-//! rendered page numbers. When rendering is unavailable, extract embedded
-//! images and OCR them in package order. Recognized image content is reported
-//! as `embedded image N`, never mislabeled as a rendered page number.
+//! Findside reads native Word text separately. For image-only and mixed DOCX,
+//! extract supported embedded `word/media/*` images (and PDFs embedded in EMF)
+//! and run existing on-device OCR. Recognized image content is reported as
+//! `embedded image N`, never mislabeled as a rendered page number.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-use super::docx_render::TempDir;
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub struct EmbeddedImageText {
     pub number: usize,
     pub text: String,
+}
+
+/// Create + remove a temporary directory. Source documents are never written.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "findside-{label}-{}-{nanos}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)
+            .with_context(|| format!("could not create temporary directory {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
@@ -44,31 +78,82 @@ pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
             .and_then(|extension| extension.to_str())
             .unwrap_or("png")
             .to_ascii_lowercase();
-        let image_path = temp.path().join(format!("image-{number}.{extension}"));
-        {
-            let mut input = archive
-                .by_name(name)
-                .with_context(|| format!("could not read embedded image {name}"))?;
-            let mut image = std::fs::File::create(&image_path).with_context(|| {
-                format!("could not create temporary image {}", image_path.display())
-            })?;
-            std::io::copy(&mut input, &mut image)
-                .with_context(|| format!("could not extract embedded image {name}"))?;
-        }
 
-        let lines = crate::macos::ocr::recognize(&image_path)
-            .with_context(|| format!("could not OCR embedded image {name}"))?;
-        let text = lines
-            .into_iter()
-            .map(|line| line.text)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = if extension == "emf" {
+            let mut bytes = Vec::new();
+            {
+                let mut input = archive
+                    .by_name(name)
+                    .with_context(|| format!("could not read embedded image {name}"))?;
+                std::io::Read::read_to_end(&mut input, &mut bytes)
+                    .with_context(|| format!("could not extract embedded image {name}"))?;
+            }
+
+            let Some(pdf_bytes) = extract_embedded_pdf_from_emf(&bytes) else {
+                continue;
+            };
+            let pdf_path = temp.path().join(format!("image-{number}.pdf"));
+            std::fs::write(&pdf_path, pdf_bytes).with_context(|| {
+                format!("could not create temporary PDF {}", pdf_path.display())
+            })?;
+            let pages = crate::macos::pdf::extract(&pdf_path)
+                .with_context(|| format!("could not read PDF embedded in EMF {name}"))?;
+            pages
+                .into_iter()
+                .map(|page| page.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            let image_path = temp.path().join(format!("image-{number}.{extension}"));
+            {
+                let mut input = archive
+                    .by_name(name)
+                    .with_context(|| format!("could not read embedded image {name}"))?;
+                let mut image = std::fs::File::create(&image_path).with_context(|| {
+                    format!("could not create temporary image {}", image_path.display())
+                })?;
+                std::io::copy(&mut input, &mut image)
+                    .with_context(|| format!("could not extract embedded image {name}"))?;
+            }
+
+            let lines = crate::macos::ocr::recognize(&image_path)
+                .with_context(|| format!("could not OCR embedded image {name}"))?;
+            lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
         if !text.trim().is_empty() {
             output.push(EmbeddedImageText { number, text });
         }
     }
 
     Ok(output)
+}
+
+/// Some Office EMF files wrap a complete rendered PDF. Extract it natively;
+/// plain EMF vector/raster metafiles without an embedded PDF are skipped.
+fn extract_embedded_pdf_from_emf(data: &[u8]) -> Option<Vec<u8>> {
+    let start = find_subslice(data, b"%PDF", false)?;
+    let relative_end = find_subslice(&data[start..], b"%%EOF", true)?;
+    let end = start + relative_end;
+    Some(data[start..end + b"%%EOF".len()].to_vec())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], reverse: bool) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    if reverse {
+        (0..=haystack.len() - needle.len())
+            .rev()
+            .find(|&index| &haystack[index..index + needle.len()] == needle)
+    } else {
+        (0..=haystack.len() - needle.len())
+            .find(|&index| &haystack[index..index + needle.len()] == needle)
+    }
 }
 
 fn is_supported_embedded_image(name: &str) -> bool {
@@ -82,7 +167,7 @@ fn is_supported_embedded_image(name: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         extension.as_str(),
-        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" | "heic" | "heif"
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "gif" | "bmp" | "webp" | "heic" | "heif" | "emf"
     )
 }
 
@@ -106,9 +191,23 @@ mod tests {
     fn filters_only_supported_embedded_images() {
         assert!(is_supported_embedded_image("word/media/image1.png"));
         assert!(is_supported_embedded_image("word/media/image2.JPEG"));
-        assert!(!is_supported_embedded_image("word/media/image3.emf"));
+        assert!(is_supported_embedded_image("word/media/image3.emf"));
         assert!(!is_supported_embedded_image("word/media/image4.wmf"));
         assert!(!is_supported_embedded_image("ppt/media/image1.png"));
         assert!(!is_supported_embedded_image("word/media/"));
+    }
+
+    #[test]
+    fn extracts_complete_pdf_payload_from_emf() {
+        let mut emf = b"prefix%PDF-1.7\nbody\n%%EOF\0suffix".to_vec();
+        let extracted = extract_embedded_pdf_from_emf(&emf).unwrap();
+        assert_eq!(extracted, b"%PDF-1.7\nbody\n%%EOF");
+        emf.clear();
+    }
+
+    #[test]
+    fn no_embedded_pdf_returns_none() {
+        assert!(extract_embedded_pdf_from_emf(b"plain EMF").is_none());
+        assert!(extract_embedded_pdf_from_emf(b"%PDF no EOF").is_none());
     }
 }

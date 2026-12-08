@@ -375,9 +375,9 @@ pub fn run_with_cancel(
         let cancelled_before_extraction =
             cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         let extraction_result = pipeline::extract(&file.absolute, file.kind, &extract_options);
-        // Rendered documents (especially DOCX) can occupy an external renderer
-        // for a while. Discard output if cancellation arrived during extraction;
-        // renderer-specific mid-conversion cancellation is renderer-dependent.
+        // Slower extraction (especially DOCX) can occupy native OCR and image
+        // rendering for a while. Discard output if cancellation arrived during
+        // extraction.
         if !cancelled_before_extraction
             && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
         {
