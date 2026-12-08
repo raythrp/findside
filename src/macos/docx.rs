@@ -52,6 +52,13 @@ impl Drop for TempDir {
 }
 
 pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
+    ocr_embedded_images_with_progress(path, |_, _| {})
+}
+
+pub fn ocr_embedded_images_with_progress(
+    path: &Path,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<Vec<EmbeddedImageText>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("could not open DOCX package {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -68,6 +75,8 @@ pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
         }
     }
     media_names.sort();
+    let total = media_names.len();
+    progress(0, total);
 
     let temp = TempDir::new("docx-embedded-ocr")?;
     let mut output = Vec::new();
@@ -90,6 +99,7 @@ pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
             }
 
             let Some(pdf_bytes) = extract_embedded_pdf_from_emf(&bytes) else {
+                progress(package_index + 1, total);
                 continue;
             };
             let pdf_path = temp.path().join(format!("image-{number}.pdf"));
@@ -116,7 +126,7 @@ pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
                     .with_context(|| format!("could not extract embedded image {name}"))?;
             }
 
-            let lines = crate::macos::ocr::recognize(&image_path)
+            let lines = crate::macos::ocr::recognize_without_language_detection(&image_path)
                 .with_context(|| format!("could not OCR embedded image {name}"))?;
             lines
                 .into_iter()
@@ -128,6 +138,7 @@ pub fn ocr_embedded_images(path: &Path) -> Result<Vec<EmbeddedImageText>> {
         if !text.trim().is_empty() {
             output.push(EmbeddedImageText { number, text });
         }
+        progress(package_index + 1, total);
     }
 
     Ok(output)
@@ -185,6 +196,20 @@ mod tests {
                 .any(|image| image.text.contains("Findside scanned PDF test needle")),
             "embedded image output: {images:?}"
         );
+    }
+
+    #[test]
+    fn embedded_image_progress_is_reported_in_order() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/scanned-sample.docx");
+        let mut events = Vec::new();
+        let output = ocr_embedded_images_with_progress(&path, |done, total| {
+            events.push((done, total));
+        })
+        .unwrap();
+        assert!(!output.is_empty());
+        assert_eq!(events.first(), Some(&(0, 1)));
+        assert_eq!(events.last(), Some(&(1, 1)));
+        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
     }
 
     #[test]

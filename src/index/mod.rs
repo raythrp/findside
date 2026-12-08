@@ -84,6 +84,12 @@ pub enum Progress {
         path: String,
         kind: Kind,
     },
+    Detail {
+        done: usize,
+        total: usize,
+        path: String,
+        unit: &'static str,
+    },
     Error {
         path: String,
         message: String,
@@ -374,7 +380,22 @@ pub fn run_with_cancel(
 
         let cancelled_before_extraction =
             cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        let extraction_result = pipeline::extract(&file.absolute, file.kind, &extract_options);
+        let extraction_result = {
+            let mut subprogress = |done: usize, total: usize| {
+                progress(Progress::Detail {
+                    done,
+                    total,
+                    path: relative.clone(),
+                    unit: "embedded image",
+                });
+            };
+            pipeline::extract_with_progress(
+                &file.absolute,
+                file.kind,
+                &extract_options,
+                Some(&mut subprogress),
+            )
+        };
         // Slower extraction (especially DOCX) can occupy native OCR and image
         // rendering for a while. Discard output if cancellation arrived during
         // extraction.

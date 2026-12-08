@@ -459,6 +459,23 @@ Every DOCX package is read natively:
 - A patched scratch clone with renderer invocation removed verified scanned + mixed `.docx`; original
   repository was not modified during investigation. No Internship source backups are used.
 
+### Long per-file work + progress
+
+Large image-only/mixed DOCX can contain hundreds of embedded screenshots. Extraction is CPU-bound;
+**not all pages or images can safely be skipped**. A file-level progress event cannot advance until
+native + embedded extraction for that DOCX returns. Findside therefore also emits
+`subProgress { done, total, path, unit: "embedded image" }` after each embedded supported image
+(including skipped unsupported EMF payloads), plus `done: 0`. CLI `subProgress`, serve
+`subProgress`, and app `embedded image N/N` show motion **without changing output**.
+
+For standalone embedded DOCX images, Findside uses accurate Vision recognition + language correction
+but disables **automatic per-image language detection**. Sampling showed ~1.7× faster processing on
+a screenshot with full sampled word recall; no OCR content is skipped. Automatic language detection
+remains enabled for other Findside OCR callers. A test on a **464-image DOCX** measured ~128 s;
+two/four-way parallel testing showed no speedup because Vision is CPU-bound. Single slow files can
+still take minutes; progress makes that visible. Native reindex + explicit retry can resume;
+unchanged completed files are not reprocessed.
+
 ### Cancellation
 
 Indexing checks cancellation before extraction and after slower extraction returns; output produced

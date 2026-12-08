@@ -32,6 +32,26 @@ pub fn recognize(path: &Path) -> Result<Vec<OcrLine>> {
     })
 }
 
+/// OCR a standalone DOCX embedded image without paying Vision's per-image
+/// automatic language-detection cost. Recognition remains accurate + corrected;
+/// this does not disable or weaken OCR, only automatic per-page language guessing.
+pub fn recognize_without_language_detection(path: &Path) -> Result<Vec<OcrLine>> {
+    autoreleasepool(|_| {
+        let url = file_url(path)?;
+
+        // SAFETY: The handler reads from a valid file URL.
+        let handler = unsafe {
+            VNImageRequestHandler::initWithURL_options(
+                VNImageRequestHandler::alloc(),
+                &url,
+                &NSDictionary::new(),
+            )
+        };
+
+        recognize_with_mode(&handler, false)
+    })
+}
+
 /// OCR a frame that AVFoundation already decoded.
 pub fn recognize_image(image: &CGImage) -> Result<Vec<OcrLine>> {
     autoreleasepool(|_| {
@@ -49,10 +69,17 @@ pub fn recognize_image(image: &CGImage) -> Result<Vec<OcrLine>> {
 }
 
 fn recognize_with(handler: &VNImageRequestHandler) -> Result<Vec<OcrLine>> {
+    recognize_with_mode(handler, true)
+}
+
+fn recognize_with_mode(
+    handler: &VNImageRequestHandler,
+    automatically_detect_language: bool,
+) -> Result<Vec<OcrLine>> {
     let request = VNRecognizeTextRequest::new();
     request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
     request.setUsesLanguageCorrection(true);
-    request.setAutomaticallyDetectsLanguage(true);
+    request.setAutomaticallyDetectsLanguage(automatically_detect_language);
 
     let requests = NSArray::from_slice(&[&*request as &VNRequest]);
     handler

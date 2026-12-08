@@ -71,6 +71,9 @@ struct IndexingState: Identifiable {
     var total = 0
     var done = 0
     var currentPath: String?
+    var subDone: Int?
+    var subTotal: Int?
+    var subUnit: String?
     var indexed = 0
     var unchanged = 0
     var skipped = 0
@@ -964,6 +967,14 @@ final class AppModel: ObservableObject {
             state.done = max(state.done, incoming)
             state.total = event.total ?? state.total
             state.currentPath = event.path
+            state.subDone = nil
+            state.subTotal = nil
+            state.subUnit = nil
+        case "subProgress":
+            state.subDone = event.done
+            state.subTotal = event.total
+            state.subUnit = event.unit ?? "step"
+            if let path = event.path { state.currentPath = path }
         case "warning":
             if let message = event.message {
                 let path = event.path ?? ""
@@ -972,6 +983,9 @@ final class AppModel: ObservableObject {
         case "removed":
             state.removed += 1
         case "done":
+            state.subDone = nil
+            state.subTotal = nil
+            state.subUnit = nil
             state.indexed = event.indexed ?? 0
             state.unchanged = event.unchanged ?? 0
             state.skipped = event.skipped ?? 0

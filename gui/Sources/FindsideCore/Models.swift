@@ -178,6 +178,7 @@ public struct IndexEvent: Decodable, Sendable {
     public let total: Int?
     public let path: String?
     public let kind: String?
+    public let unit: String?
     public let message: String?
     public let indexed: Int?
     public let unchanged: Int?
@@ -199,6 +200,7 @@ public struct IndexEvent: Decodable, Sendable {
         case total
         case path
         case kind
+        case unit
         case message
         case indexed
         case unchanged

@@ -120,6 +120,17 @@ impl Extraction {
 }
 
 pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction> {
+    extract_with_progress(path, kind, options, None)
+}
+
+/// Like `extract`, but report `(done, total)` inside long embedded-image DOCX
+/// extraction. `subprogress` does not alter which content is read or emitted.
+pub fn extract_with_progress(
+    path: &Path,
+    kind: Kind,
+    options: &Options,
+    subprogress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Extraction> {
     options.validate()?;
     match kind {
         Kind::Text => {
@@ -160,7 +171,7 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
                 detail: Detail::Pdf { pages: count },
             })
         }
-        Kind::WordProcessing => extract_word_processing(path),
+        Kind::WordProcessing => extract_word_processing(path, subprogress),
         Kind::Spreadsheet => {
             let rows = macos::office::read_spreadsheet(path)?;
             let segments = rows
@@ -320,14 +331,17 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
     }
 }
 
-fn extract_word_processing(path: &Path) -> Result<Extraction> {
+fn extract_word_processing(
+    path: &Path,
+    subprogress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Extraction> {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase);
 
     if extension.as_deref() == Some("docx") {
-        extract_docx_native(path)
+        extract_docx_native(path, subprogress)
     } else {
         let text = macos::office::read_word_processing(path)?;
         Ok(Extraction {
@@ -337,7 +351,10 @@ fn extract_word_processing(path: &Path) -> Result<Extraction> {
     }
 }
 
-fn extract_docx_native(path: &Path) -> Result<Extraction> {
+fn extract_docx_native(
+    path: &Path,
+    subprogress: Option<&mut dyn FnMut(usize, usize)>,
+) -> Result<Extraction> {
     let mut segments = Vec::new();
     let mut first_error = None;
 
@@ -352,7 +369,13 @@ fn extract_docx_native(path: &Path) -> Result<Extraction> {
         }
     }
 
-    match macos::docx::ocr_embedded_images(path) {
+    let embedded_result = match subprogress {
+        Some(callback) => macos::docx::ocr_embedded_images_with_progress(path, |done, total| {
+            callback(done, total)
+        }),
+        None => macos::docx::ocr_embedded_images(path),
+    };
+    match embedded_result {
         Ok(embedded) => {
             segments.extend(embedded.into_iter().map(|image| Segment {
                 start: None,

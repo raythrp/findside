@@ -504,6 +504,18 @@ fn print_progress_json(event: index::Progress) {
             "path": path,
             "kind": kind.key(),
         }),
+        index::Progress::Detail {
+            done,
+            total,
+            path,
+            unit,
+        } => serde_json::json!({
+            "event": "subProgress",
+            "done": done,
+            "total": total,
+            "path": path,
+            "unit": unit,
+        }),
         index::Progress::Error { path, message } => {
             serde_json::json!({ "event": "warning", "path": path, "message": message })
         }
@@ -527,6 +539,17 @@ fn print_progress(event: index::Progress) {
         } => {
             if kind.is_media() || done == total || done % 250 == 0 {
                 eprintln!("[{done}/{total}] {path}");
+            }
+        }
+        index::Progress::Detail {
+            done,
+            total,
+            path,
+            unit,
+        } => {
+            // Don't flood terminals; always print completion and milestones.
+            if done == total || done == 1 || done % 50 == 0 {
+                eprintln!("[{done}/{total} {unit}] {path}");
             }
         }
         index::Progress::Error { path, message } => {

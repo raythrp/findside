@@ -297,6 +297,16 @@ struct DetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let done = indexing.subDone,
+                    let total = indexing.subTotal,
+                    total > 0
+                {
+                    let unit = indexing.subUnit ?? "step"
+                    Text("· \(unit) \(done)/\(total)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
                 if let remaining = indexing.remainingLabel {
                     Text(remaining).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }

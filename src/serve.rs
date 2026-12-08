@@ -303,6 +303,15 @@ fn progress_json(event: Progress) -> (&'static str, Value) {
             "file",
             json!({"done": done, "total": total, "path": path, "kind": kind.key()}),
         ),
+        Progress::Detail {
+            done,
+            total,
+            path,
+            unit,
+        } => (
+            "subProgress",
+            json!({"done": done, "total": total, "path": path, "unit": unit}),
+        ),
         Progress::Error { path, message } => ("warning", json!({"path": path, "message": message})),
         Progress::Removed { path } => ("removed", json!({"path": path})),
     }
