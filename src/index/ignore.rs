@@ -33,6 +33,7 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
     "DerivedData/",
     ".git/",
     ".build/",
+    "~$*",
 ];
 
 pub struct Loaded {
