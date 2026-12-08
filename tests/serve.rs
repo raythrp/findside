@@ -517,3 +517,31 @@ fn pptx_matches_report_slide_location() {
         "search: {search}"
     );
 }
+
+#[test]
+fn word_documents_index_from_serve_workers() {
+    let temp = TempDir::new("word");
+    let folder = temp.path().join("documents");
+    fs::create_dir_all(&folder).unwrap();
+    write_text(
+        &folder,
+        "note.rtf",
+        r"{\rtf1\ansi Findside off-main Word test needle}",
+    );
+
+    let mut daemon = Daemon::start(&temp.path().join("index.sqlite"));
+    let id = daemon.request(
+        "indexFolder",
+        json!({"folder": folder, "allowNetwork": false, "skipProblems": false}),
+    );
+    let (_, result) = daemon.wait(id);
+    assert_eq!(result["result"]["indexed"], 1, "index failed: {result}");
+    assert_eq!(result["result"]["errors"], 0, "index failed: {result}");
+
+    let id = daemon.request(
+        "search",
+        json!({"query": "needle", "limit": 20, "prefixLast": true}),
+    );
+    let (_, search) = daemon.wait(id);
+    assert_eq!(search["result"]["count"], 1, "search: {search}");
+}

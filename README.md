@@ -3,8 +3,8 @@
 Local content search for macOS. You pick a folder, findside indexes what is inside it — text,
 PDFs, Office documents, images, audio, and video — and then searches filenames and file *contents*.
 Everything runs on the machine. Text extraction uses Apple's own frameworks: Vision for OCR,
-Speech for transcription, PDFKit for PDFs, AppKit for legacy Office formats. There is no network
-path in the extraction pipeline.
+Speech for transcription, PDFKit for PDFs, AppKit for legacy Office formats, and Vision OCR
+(including scanned PDF pages and standalone images). There is no network path in the extraction pipeline.
 
 ## Status
 
@@ -163,6 +163,7 @@ The walk always skips hidden entries and unsupported extensions. On top of that,
 globs from three sources, later rules winning:
 
 1. built-in directories: `node_modules/`, `target/`, `dist/`, `DerivedData/`, `.git/`, `.build/`;
+   Microsoft Office temporary `~$*` lock files are also skipped;
 2. app-wide patterns from Settings, or repeated `--exclude GLOB` flags;
 3. `<folder>/.findsideignore`, one pattern per line.
 
@@ -209,7 +210,7 @@ A content match carries a `source_location` saying where inside the file it came
 
 | File kind | Location |
 |---|---|
-| PDF | `page N` (1-based page number) |
+| PDF | `page N` (1-based page number; PDFKit text or on-device OCR for image-only pages) |
 | Word documents (`.doc`, `.docx`, `.odt`, `.rtf`, …) | `page N` when the document has page breaks |
 | Presentations (`.pptx`) | `slide N` (native slide number) |
 | Spreadsheets (`.xlsx`, `.xls`, `.ods`, …) | `SheetName, row N` (native sheet + 1-based row; blank rows still count) |

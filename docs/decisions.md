@@ -362,3 +362,49 @@ counts for large workbooks. Office page numbers depend on form feeds inserted by
 document reader and reflect how the document paginates, not necessarily a reader's rendered
 layout. Single-page documents show no `page 1`. Re-extraction is required once to populate
 locations on existing indexes.
+
+## ADR-23: Scanned PDF OCR, off-main Office reads, and `~$` lock exclusion
+
+**Decision.** Three corrections keep native document indexing reliable.
+
+1. **Word extraction no longer imposes `MainThreadMarker`.** Findside `serve` indexes each folder on
+   a worker thread. AppKit document reading used by `.doc`, `.docx`, `.odt`, `.rtf`, and `.wordml`
+   does not require Findside to pre-reject those workers. `read_word_processing()` remains inside an
+   autorelease pool. The existing `document_segments` processing and per-page `source_location` are
+   unchanged. Tests cover extraction off the main thread and a real `serve` `indexFolder` request.
+
+   The earlier `AppKit document loading must run on the main thread` failures were caused by this
+   Findside check, not by corrupt documents. On a scan of `Internship`, removing only the check
+   recovered all previously failed word files whose pages contained extractable content; the rest
+   were `no extractable text`, not read errors.
+
+2. **Image-only PDF pages use Vision OCR.** PDF pages with a PDFKit text layer keep that text. Only
+   pages whose `page.string()` is empty are rendered. Rendering uses PDFKit `CropBox`, Core
+   Graphics, **200 DPI**, a **white background**, `page.transformContext_forBox`, and `page.drawWithBox_toContext`;
+   output per side is capped at **5,000 px** to bound memory. The rendered `CGImage` goes to the
+   existing on-device `macos::ocr::recognize_image`. Recognized lines are joined with newlines and
+   remain on the existing `page N` segment. Truly blank pages still produce no text; rendering or
+   OCR failures on an attempted page are errors. Non-empty pages are not rendered or OCR'd, and
+   locked/corrupt PDFs still fail as before.
+
+3. **Microsoft Office `~$*` temporary locks are excluded.** `scan::collect` rejects entries whose
+   file name starts with `~$`. These 165-byte or shorter owner-lock stubs are not source documents;
+   `.xlsx` locks otherwise fail as invalid ZIP, and `.docx`/`.doc`/`.rtf` locks otherwise add noise.
+   Because `~$` files are no longer discovered, a normal clean rescan prunes previously indexed or
+   problem rows. A retry-only pass cannot remove them.
+
+**Why.** The first issue blocked hundreds of valid Office documents in normal app-driven indexing.
+The second makes scanned PDFs searchable without external tools while preserving provenance. The
+third removes false problems created by Office temporary files, not by Findside. All processing
+remains local; no network OCR or external converter is added.
+
+**Cost.** Image-only PDF pages cost rendering + OCR time and bounded per-page memory; render scale
+is reduced for very large pages. OCR quality depends on scan quality, fonts, language, rotation,
+and Vision recognition. Multi-page scanned documents can take substantially longer than text PDFs.
+Scanned Word pages are separate from scanned-PDF OCR. Findside does not infer `OCR` vs `text layer`
+in `source_location`; it records location, not extraction method.
+
+**Recovery.** Back up `~/Library/Application Support/Findside/index.sqlite`, rebuild Findside, run a
+normal rescan of affected folders, or use **Retry Failed** for existing `error` rows and
+**Retry Skipped** for scanned `no extractable text` PDFs. Normal `skip_problems` passes do not retry
+problems implicitly. **Retry Failed** alone does not prune `~$`; run a normal clean rescan.

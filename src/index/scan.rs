@@ -56,6 +56,10 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
             if entry.depth() == 0 {
                 return true;
             }
+            if is_office_temp_lock(entry.path()) {
+                excluded += 1;
+                return false;
+            }
             let hidden = is_hidden(entry.path());
             if hidden && !is_icloud_placeholder(entry.path()) {
                 return false;
@@ -159,6 +163,14 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|name| name.starts_with('.'))
 }
 
+/// Microsoft Office temporary owner-lock files (`~$Report.docx`,
+/// `~$Report.xlsx`, …), which are never source documents.
+fn is_office_temp_lock(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("~$"))
+}
+
 fn is_icloud_placeholder(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -212,6 +224,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn office_temporary_lock_files_are_skipped() {
+        let temp = TempDir::new();
+        let root = temp.0.join("documents");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("~$Report.docx"), "owner lock").unwrap();
+        fs::write(root.join("~$Report.xlsx"), "owner lock").unwrap();
+        fs::write(root.join("~$Report.pptx"), "owner lock").unwrap();
+        fs::write(root.join("Report.docx"), "document").unwrap();
+
+        let scan = collect(&root, &Excludes::load(&root, &[]).excludes);
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files[0].relative, Path::new("Report.docx"));
+        assert!(scan.errors.is_empty());
     }
 
     #[test]

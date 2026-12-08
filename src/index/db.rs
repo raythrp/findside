@@ -50,7 +50,7 @@ const SCHEMA_VERSION: i64 = 4;
 /// their version raised. Unchanged media is then re-extracted without forcing
 /// a full document pass.
 const TEXT_EXTRACTOR_VERSION: i64 = 1;
-const PDF_EXTRACTOR_VERSION: i64 = 1;
+const PDF_EXTRACTOR_VERSION: i64 = 2;
 const WORD_EXTRACTOR_VERSION: i64 = 1;
 const SHEET_EXTRACTOR_VERSION: i64 = 1;
 const SLIDES_EXTRACTOR_VERSION: i64 = 1;

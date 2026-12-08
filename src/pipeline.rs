@@ -161,7 +161,6 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
             })
         }
         Kind::WordProcessing => {
-            require_main_thread()?;
             let text = macos::office::read_word_processing(path)?;
             Ok(Extraction {
                 segments: document_segments(text, "page"),
@@ -423,18 +422,35 @@ fn plain(text: String, detail: Detail) -> Extraction {
     }
 }
 
-fn require_main_thread() -> Result<()> {
-    objc2::MainThreadMarker::new()
-        .context("AppKit document loading must run on the main thread")?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn locations(segments: &[Segment]) -> Vec<Option<String>> {
         segments.iter().map(|s| s.source_location.clone()).collect()
+    }
+
+    #[test]
+    fn word_processing_extraction_works_off_the_main_thread() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "findside-word-thread-{}-{nanos}.rtf",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{\\rtf1\\ansi Off-main document test}").unwrap();
+
+        let worker = std::thread::spawn({
+            let path = path.clone();
+            move || extract(&path, Kind::WordProcessing, &Options::default())
+        });
+        let extraction = worker.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!extraction.is_empty());
+        assert!(extraction.joined_text().contains("Off-main document test"));
     }
 
     #[test]
