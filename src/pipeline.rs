@@ -125,7 +125,21 @@ pub fn extract(path: &Path, kind: Kind, options: &Options) -> Result<Extraction>
         Kind::Text => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("could not read {}", path.display()))?;
-            Ok(plain(text, Detail::Plain))
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase);
+            match extension.as_deref() {
+                Some("csv") => Ok(Extraction {
+                    segments: delimited_segments(&text, ','),
+                    detail: Detail::Plain,
+                }),
+                Some("tsv") => Ok(Extraction {
+                    segments: delimited_segments(&text, '\t'),
+                    detail: Detail::Plain,
+                }),
+                _ => Ok(plain(text, Detail::Plain)),
+            }
         }
         Kind::Pdf => {
             let pages = macos::pdf::extract(path)?;
@@ -339,6 +353,64 @@ fn document_segments(text: String, label: &str) -> Vec<Segment> {
         .collect()
 }
 
+/// CSV and TSV are plain-text files, but each non-empty row is a spreadsheet
+/// row with a `Sheet1, row N` location. Native blank rows still count.
+fn delimited_segments(text: &str, delimiter: char) -> Vec<Segment> {
+    parse_delimited_rows(text, delimiter)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, cells)| cells.iter().any(|cell| !cell.trim().is_empty()))
+        .map(|(index, cells)| Segment {
+            start: None,
+            source: None,
+            source_location: Some(format!("Sheet1, row {}", index + 1)),
+            text: cells.join("\t"),
+        })
+        .collect()
+}
+
+fn parse_delimited_rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delimiter {
+            row.push(std::mem::take(&mut field));
+        } else if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(ch);
+        }
+    }
+
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+
+    rows
+}
+
 fn plain(text: String, detail: Detail) -> Extraction {
     Extraction {
         segments: vec![Segment {
@@ -363,6 +435,36 @@ mod tests {
 
     fn locations(segments: &[Segment]) -> Vec<Option<String>> {
         segments.iter().map(|s| s.source_location.clone()).collect()
+    }
+
+    #[test]
+    fn delimited_segments_number_csv_rows_and_skip_blank_rows() {
+        let segments = delimited_segments(
+            "name,notes\r\nAlice,\"hello, world\"\n\nBob,\"multi\nline\"\n",
+            ',',
+        );
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            segments[0].source_location.as_deref(),
+            Some("Sheet1, row 1")
+        );
+        assert_eq!(segments[0].text, "name\tnotes");
+        assert_eq!(
+            segments[1].source_location.as_deref(),
+            Some("Sheet1, row 2")
+        );
+        assert_eq!(segments[1].text, "Alice\thello, world");
+        assert_eq!(
+            segments[2].source_location.as_deref(),
+            Some("Sheet1, row 4")
+        );
+        assert_eq!(segments[2].text, "Bob\tmulti\nline");
+    }
+
+    #[test]
+    fn delimited_segments_handle_escaped_quotes() {
+        let segments = delimited_segments("a,b\n\"x\"\"y\",z", ',');
+        assert_eq!(segments[1].text, "x\"y\tz");
     }
 
     #[test]

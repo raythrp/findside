@@ -49,7 +49,7 @@ const SCHEMA_VERSION: i64 = 4;
 /// Existing rows default to 0, so only extractors that actually changed need
 /// their version raised. Unchanged media is then re-extracted without forcing
 /// a full document pass.
-const TEXT_EXTRACTOR_VERSION: i64 = 0;
+const TEXT_EXTRACTOR_VERSION: i64 = 1;
 const PDF_EXTRACTOR_VERSION: i64 = 1;
 const WORD_EXTRACTOR_VERSION: i64 = 1;
 const SHEET_EXTRACTOR_VERSION: i64 = 1;

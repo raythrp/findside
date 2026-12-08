@@ -340,9 +340,11 @@ came from. Extractors populate it as follows: PDFs emit one segment per non-empt
 `page N`; word-processing documents split on form-feed page breaks from AppKit with `page N` when
 more than one page has text; `.pptx` emits one segment per slide with `slide N` from the native
 slide number; spreadsheets emit one segment per non-empty row with `SheetName, row N`, where `N`
-is the native 1-based row number in the sheet. Plain text, images, and media leave `source_location`
+is the native 1-based row number in the sheet. CSV and TSV, which are plain-text kinds, emit one
+segment per non-empty row with `Sheet1, row N`, keeping quoted multi-line cells and native blank-row
+numbers. Other plain text, images, and media leave `source_location`
 empty. Timed media already carry `start` + `source`. Schema v4 adds `segments.source_location`; existing
-indexes migrate in place. `TEXT`, `IMAGE`, `AUDIO`, and `VIDEO` extractor versions are unchanged; `PDF`, `WORD`, `SHEET`, and `SLIDES` are bumped so a single re-extraction backfills locations.
+indexes migrate in place. `IMAGE`, `AUDIO`, and `VIDEO` extractor versions are unchanged; `TEXT`, `PDF`, `WORD`, `SHEET`, and `SLIDES` are bumped so a single re-extraction backfills locations (`TEXT` for CSV/TSV per-row extraction).
 
 **Propagation.** `search` returns `source_location` on hits whose best matching segment is content (not a
 filename-only match); the CLI prints it on content hits in text mode and emits `source_location` in

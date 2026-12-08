@@ -213,14 +213,15 @@ A content match carries a `source_location` saying where inside the file it came
 | Word documents (`.doc`, `.docx`, `.odt`, `.rtf`, …) | `page N` when the document has page breaks |
 | Presentations (`.pptx`) | `slide N` (native slide number) |
 | Spreadsheets (`.xlsx`, `.xls`, `.ods`, …) | `SheetName, row N` (native sheet + 1-based row; blank rows still count) |
+| CSV / TSV | `Sheet1, row N` (native 1-based row; blank rows still count; quoted multi-line cells supported) |
 | Plain text, images, other documents | none |
 | Audio / video | `start` timestamp + `source` (`audio` / `screen`) instead |
 
 Filename-only matches have no `source_location`. Word page numbers come from page breaks the system
 document reader inserts; they follow what the document lays out, not a rendered reflow. Single-page
 documents show no `page 1` label. Extraction produces one segment per PDF page, Office page,
-slide, and non-empty spreadsheet row; still, results are collapsed to one hit per file, showing the
-best matching location. This is schema v4; an existing index migrates in place, and documents are
+slide, and non-empty spreadsheet, CSV, or TSV row; still, results are collapsed to one hit per file,
+showing the best matching location. This is schema v4; an existing index migrates in place, and documents are
 re-extracted once (extractor version bump) on the next indexing run.
 
 ## Performance
