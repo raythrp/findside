@@ -161,7 +161,12 @@ fn index_search_reindex_and_remove_round_trip() {
 
     let id = daemon.request(
         "search",
-        json!({"query": "alpha", "limit": 20, "prefixLast": true}),
+        json!({
+            "query": "alpha",
+            "limit": 20,
+            "prefixLast": true,
+            "excludePatterns": ["*.log"],
+        }),
     );
     let (_, search) = daemon.wait(id);
     assert_eq!(search["result"]["count"], 1, "search: {search}");
@@ -332,7 +337,12 @@ fn exclusions_apply_to_index_and_status() {
 
     let id = daemon.request(
         "search",
-        json!({"query": "alpha", "limit": 20, "prefixLast": true}),
+        json!({
+            "query": "alpha",
+            "limit": 20,
+            "prefixLast": true,
+            "excludePatterns": ["*.log"],
+        }),
     );
     let (_, search) = daemon.wait(id);
     assert_eq!(search["result"]["count"], 1, "search: {search}");
@@ -446,7 +456,16 @@ fn retry_problems_is_explicit_and_scoped() {
         json!({"query": "delta", "limit": 20, "prefixLast": true}),
     );
     let (_, search) = daemon.wait(id);
-    assert_eq!(search["result"]["count"], 0, "later.txt was not indexed");
+    assert_eq!(
+        search["result"]["count"], 1,
+        "live text search finds later.txt without indexing it: {search}"
+    );
+    let id = daemon.request("status", json!({}));
+    let (_, status) = daemon.wait(id);
+    assert_eq!(
+        status["result"]["files"]["total"], 2,
+        "the retry did not add later.txt to the index: {status}"
+    );
 
     // Retrying failures finds nothing; retrying skipped finds nothing now too.
     let id = daemon.request(

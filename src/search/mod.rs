@@ -1,12 +1,16 @@
-//! Search across indexed segments.
+//! Search across indexed segments and live plain-text files.
 //!
-//! Queries are parsed into safe FTS5 syntax, ranked with bm25, and collapsed
-//! to the best matching segment per file. Filters are applied in the same
-//! statement so the FTS index stays the only place text is read from.
+//! Extracted media text is queried from FTS5, ranked with bm25, and collapsed
+//! to the best matching segment per file. Plain text is read from disk by
+//! [`live`] on every query, so edits do not need a reindex. Both result sets
+//! are merged with one ranking order.
 
+pub mod live;
 pub mod query;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{params_from_iter, types::Value};
@@ -56,7 +60,51 @@ pub struct Hit {
     pub score: f64,
 }
 
-pub fn run(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
+pub struct Results {
+    pub hits: Vec<Hit>,
+    pub live: live::Report,
+}
+
+/// Search indexed transcripts and live plain-text files, then merge.
+pub fn run(
+    db: &Db,
+    query: &Query,
+    limit: usize,
+    options: &live::Options,
+    cache: &live::Cache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Results> {
+    let mut hits = run_indexed(db, query, limit)?;
+    let live = live::search(db, query, options, cache, cancel)?;
+
+    // Text rows from an older index are discarded even before migration runs;
+    // the live view of the filesystem is authoritative for plain text.
+    hits.retain(|hit| hit.kind != Kind::Text);
+    let mut seen = HashSet::with_capacity(hits.len() + live.hits.len());
+    seen.extend(hits.iter().map(|hit| hit.path.clone()));
+    for hit in live.hits {
+        if seen.insert(hit.path.clone()) {
+            hits.push(hit);
+        }
+    }
+
+    hits.sort_by(|a, b| {
+        b.matched
+            .eq(&MatchSource::Name)
+            .cmp(&a.matched.eq(&MatchSource::Name))
+            .then_with(|| a.score.total_cmp(&b.score))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    hits.truncate(limit);
+    Ok(Results {
+        hits,
+        live: live.report,
+    })
+}
+
+/// Search only the stored index. Plain text lives on disk, so production
+/// callers should use [`run`] instead.
+pub fn run_indexed(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
     if limit == 0 {
         bail!("--limit must be at least 1");
     }
@@ -225,7 +273,7 @@ LIMIT ?{limit_param}
     Ok(hits)
 }
 
-fn collapse_whitespace(text: &str) -> String {
+pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -265,12 +313,12 @@ mod tests {
 
     fn search(db: &Db, input: &str) -> Vec<Hit> {
         let query = query::parse(input).unwrap();
-        run(db, &query, 20).unwrap()
+        run_indexed(db, &query, 20).unwrap()
     }
 
     fn search_prefix_last(db: &Db, input: &str) -> Vec<Hit> {
         let query = query::parse_prefix_last(input).unwrap();
-        run(db, &query, 20).unwrap()
+        run_indexed(db, &query, 20).unwrap()
     }
 
     #[test]
@@ -542,7 +590,7 @@ mod tests {
 
         assert_eq!(search(&db, "before:1970-01-03 invoice").len(), 1);
         let query = query::parse("invoice").unwrap();
-        assert_eq!(run(&db, &query, 1).unwrap().len(), 1);
-        assert!(run(&db, &query, 0).is_err());
+        assert_eq!(run_indexed(&db, &query, 1).unwrap().len(), 1);
+        assert!(run_indexed(&db, &query, 0).is_err());
     }
 }

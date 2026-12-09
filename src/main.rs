@@ -148,6 +148,9 @@ enum Command {
         /// Treat the final search term as a prefix (used while typing).
         #[arg(long)]
         prefix_last: bool,
+        /// Exclude paths matching a glob (repeatable). Merged with `.findsideignore`.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
     },
 }
 
@@ -325,7 +328,17 @@ fn run() -> Result<()> {
             open,
             reveal,
             prefix_last,
-        } => run_search(&db_path, &query, limit, json, open, reveal, prefix_last)?,
+            exclude,
+        } => run_search(
+            &db_path,
+            &query,
+            limit,
+            json,
+            open,
+            reveal,
+            prefix_last,
+            &exclude,
+        )?,
     }
 
     Ok(())
@@ -336,6 +349,11 @@ struct JsonOutput<'a> {
     query: &'a str,
     count: usize,
     elapsed_ms: u64,
+    live_text_partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_text_note: Option<&'a str>,
+    live_text_scanned_bytes: u64,
+    live_text_candidates: usize,
     results: Vec<JsonHit<'a>>,
 }
 
@@ -359,6 +377,7 @@ struct JsonHit<'a> {
     score: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_search(
     db_path: &Path,
     query: &str,
@@ -367,6 +386,7 @@ fn run_search(
     open: bool,
     reveal: bool,
     prefix_last: bool,
+    exclude: &[String],
 ) -> Result<()> {
     if !db_path.exists() {
         bail!(
@@ -382,7 +402,10 @@ fn run_search(
         search::query::parse(query)?
     };
     let started = Instant::now();
-    let hits = search::run(&db, &parsed, limit)?;
+    let options = search::live::Options::new(exclude.to_vec());
+    let cache = search::live::Cache::default();
+    let results = search::run(&db, &parsed, limit, &options, &cache, None)?;
+    let hits = results.hits;
     let elapsed = started.elapsed();
 
     if json {
@@ -390,6 +413,10 @@ fn run_search(
             query,
             count: hits.len(),
             elapsed_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+            live_text_partial: results.live.partial,
+            live_text_note: results.live.note.as_deref(),
+            live_text_scanned_bytes: results.live.scanned_bytes,
+            live_text_candidates: results.live.candidates,
             results: hits
                 .iter()
                 .map(|hit| JsonHit {
@@ -412,6 +439,16 @@ fn run_search(
         writeln!(stdout)?;
     } else {
         print_hits(query, &hits, elapsed);
+        if results.live.partial {
+            println!(
+                "note: {}",
+                results
+                    .live
+                    .note
+                    .as_deref()
+                    .unwrap_or("plain-text search was partial")
+            );
+        }
     }
 
     if open {

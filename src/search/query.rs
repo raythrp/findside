@@ -21,10 +21,31 @@ use crate::extract::Kind;
 pub struct Query {
     /// FTS5 match expression built from the free-text terms.
     pub match_expr: Option<String>,
+    /// Structured terms used by live plain-text search. FTS uses `match_expr`;
+    /// both are built from the same parsed input.
+    pub terms: Vec<Term>,
     pub kinds: Vec<Kind>,
     pub after: Option<String>,
     pub before: Option<String>,
     pub folders: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermField {
+    /// Match the term against the filename or the content.
+    Any,
+    /// Match the term against the filename only.
+    Name,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    /// Term text without a trailing `*`.
+    pub text: String,
+    pub field: TermField,
+    pub phrase: bool,
+    pub prefix: bool,
+    pub negated: bool,
 }
 
 struct Token {
@@ -109,6 +130,9 @@ fn parse_with(input: &str, prefix_mode: PrefixMode) -> Result<Query> {
                         bail!("name: needs a search term");
                     };
                     positive.push(format!("name : ({term})"));
+                    if let Some(term) = structured_term(value, false, false, TermField::Name) {
+                        query.terms.push(term);
+                    }
                     continue;
                 }
                 _ => {}
@@ -116,6 +140,11 @@ fn parse_with(input: &str, prefix_mode: PrefixMode) -> Result<Query> {
         }
 
         if let Some(term) = fts_term(text, token.phrase) {
+            if let Some(structured) =
+                structured_term(text, token.phrase, token.negated, TermField::Any)
+            {
+                query.terms.push(structured);
+            }
             if token.negated {
                 negative.push(term);
             } else {
@@ -309,6 +338,38 @@ fn is_date(value: &str) -> bool {
     let month = value[5..7].parse::<u32>().unwrap_or(0);
     let day = value[8..10].parse::<u32>().unwrap_or(0);
     (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Build the structured form used by live search. Mirrors [`fts_term`]:
+/// punctuation-only terms are ignored, and only an all-alphanumeric trailing
+/// `*` becomes a prefix.
+fn structured_term(text: &str, phrase: bool, negated: bool, field: TermField) -> Option<Term> {
+    let text = text.trim();
+    if !text.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+
+    if !phrase
+        && let Some(prefix) = text.strip_suffix('*')
+        && !prefix.is_empty()
+        && prefix.chars().all(|c| c.is_alphanumeric())
+    {
+        return Some(Term {
+            text: prefix.to_string(),
+            field,
+            phrase: false,
+            prefix: true,
+            negated,
+        });
+    }
+
+    Some(Term {
+        text: text.to_string(),
+        field,
+        phrase,
+        prefix: false,
+        negated,
+    })
 }
 
 /// Convert one term to safe FTS5 syntax. `None` means the token has no

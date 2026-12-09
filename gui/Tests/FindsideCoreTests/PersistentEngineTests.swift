@@ -89,6 +89,46 @@ final class PersistentEngineTests: XCTestCase {
         XCTAssertEqual(events.last?.indexed, 99)
     }
 
+    func testSearchForwardsExcludesAndDecodesPartialResults() async throws {
+        let log = tempDir.appendingPathComponent("requests.log")
+        let script = tempDir.appendingPathComponent("records-search")
+        try #"""
+            #!/bin/sh
+            while IFS= read -r line; do
+              printf '%s\n' "$line" >> "\#(log.path)"
+              id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+              case "$line" in
+                *'"method":"shutdown"'*)
+                  printf '{"id":%s,"result":"ok"}\n' "$id"
+                  exit 0
+                  ;;
+                *)
+                  printf '{"id":%s,"result":{"query":"alpha","count":0,"elapsed_ms":2,"live_text_partial":true,"live_text_note":"Plain-text search stopped after 64 MB; results may be incomplete.","live_text_scanned_bytes":67108864,"live_text_candidates":42,"results":[]}}\n' "$id"
+                  ;;
+              esac
+            done
+            """#
+            .write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: script.path
+        )
+
+        let engine = try PersistentEngine(cliURL: script)
+        let response = try await engine.search(
+            "alpha", limit: 5, excludePatterns: ["*.log"])
+        XCTAssertEqual(response.liveTextPartial, true)
+        XCTAssertEqual(response.liveTextScannedBytes, 67_108_864)
+        XCTAssertEqual(response.liveTextCandidates, 42)
+
+        let forwarded = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(
+            forwarded.contains("\"excludePatterns\":[\"*.log\"]"),
+            "request did not carry excludes: \(forwarded)"
+        )
+        await engine.shutdown()
+    }
+
     func testDaemonExitFailsPendingRequestInsteadOfHanging() async throws {
         let exited = tempDir.appendingPathComponent("exits-immediately")
         try "#!/bin/sh\nexit 0\n".write(to: exited, atomically: true, encoding: .utf8)

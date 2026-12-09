@@ -207,7 +207,14 @@ Results are ranked by bm25 and collapsed to one hit per file, showing the best m
 `modified`, `match` (`name` or `content`), `start` for transcripts, an optional `snippet`,
 `name_highlight`, an optional `source_location`, and the raw `score` (lower is better). Highlighted
 text is wrapped in `\u0001` and `\u0002` control characters so filenames containing brackets are not
-corrupted. Search never reads files — only the index built by `index`.
+corrupted.
+
+Extracted PDF/Office/image/audio/video text lives in the index. Plain-text files are read from disk
+on every search instead, so new and edited files match immediately without reindexing. The walk
+honors the same exclusions as indexing, uses a process-local cache, and stops after 64 MB or one
+second, whichever comes first. A truncated walk is never silent: the CLI prints a note, `--json`
+adds `live_text_partial`/`live_text_note`/`live_text_scanned_bytes`/`live_text_candidates`, and the
+app shows a **Partial text search** warning.
 
 ### Source locations
 
@@ -232,8 +239,9 @@ not invoke Microsoft Word, `osascript`, external converters, or other apps. Sing
 show no `page 1` on approximate paths; rendered PDF documents show `page 1`. Extraction produces
 one segment per PDF page, Office page, slide, embedded-image recovery, and non-empty spreadsheet,
 CSV, or TSV row; still, results are collapsed to one hit per file, showing the best matching
-location. This is schema v4; an existing index migrates in place, and documents are re-extracted
-once (extractor version bump) on the next indexing run.
+location. This is schema v5; an existing index migrates in place. The migration removes the old
+plain-text copies, rebuilds FTS, and vacuums once; documents re-extract when their extractor
+version changes.
 
 ## Performance
 
@@ -247,8 +255,10 @@ release binary:
 | Search with filters (`quarterly report -draft`) | 0.04 s |
 
 The index was 7.3 MB. Text files are the easy case: OCR, PDF, and Speech dominate real-world runs,
-which is why extraction happens once at index time and re-indexing skips unchanged files. Search
-reads only SQLite and never touches the files themselves.
+which is why extraction happens once at index time and re-indexing skips unchanged files. Plain
+text is no longer stored at all; searches read those files live from disk with a bounded walk and
+cache (see ADR-26), so edited text appears without a reindex. The numbers above predate the live
+walk; on the 10,000-file synthetic tree its first pass is dominated by reading those same files.
 
 ## Why the bundled app matters
 

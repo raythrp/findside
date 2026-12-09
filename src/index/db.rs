@@ -43,13 +43,13 @@ fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     db_path.with_file_name(format!("{name}-{suffix}"))
 }
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Bump a version when its extractor starts producing different segments.
 /// Existing rows default to 0, so only extractors that actually changed need
 /// their version raised. Unchanged media is then re-extracted without forcing
 /// a full document pass.
-const TEXT_EXTRACTOR_VERSION: i64 = 1;
+const TEXT_EXTRACTOR_VERSION: i64 = 2;
 const PDF_EXTRACTOR_VERSION: i64 = 2;
 const WORD_EXTRACTOR_VERSION: i64 = 2;
 const SHEET_EXTRACTOR_VERSION: i64 = 1;
@@ -292,12 +292,18 @@ impl Db {
                 migrate_v1_to_v2(&conn)?;
                 migrate_v2_to_v3(&conn)?;
                 migrate_v3_to_v4(&conn)?;
+                migrate_v4_to_v5(&conn)?;
             }
             2 => {
                 migrate_v2_to_v3(&conn)?;
                 migrate_v3_to_v4(&conn)?;
+                migrate_v4_to_v5(&conn)?;
             }
-            3 => migrate_v3_to_v4(&conn)?,
+            3 => {
+                migrate_v3_to_v4(&conn)?;
+                migrate_v4_to_v5(&conn)?;
+            }
+            4 => migrate_v4_to_v5(&conn)?,
             _ => {}
         }
 
@@ -724,6 +730,43 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Remove persisted plain-text segments. Plain text is searched live from the
+/// filesystem, so the old copy and its FTS postings are dead weight. Filename
+/// matching for text files moves to the live walker as well.
+fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM segments
+         WHERE file_id IN (SELECT id FROM files WHERE kind = 'text')",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE files SET extractor_version = ?1 WHERE kind = 'text'",
+        params![TEXT_EXTRACTOR_VERSION],
+    )?;
+    let has_fts: i64 = tx.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'segments_fts'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_fts == 0 {
+        // A hand-built/very old index can lack FTS. Real v3+ indexes have it.
+        tx.execute_batch(FTS_SCHEMA)?;
+    }
+    tx.execute(
+        "INSERT INTO segments_fts(segments_fts) VALUES('rebuild')",
+        [],
+    )?;
+    tx.pragma_update(None, "user_version", 5)?;
+    tx.commit()?;
+
+    // Deleting rows only moves pages to the freelist. Reclaim them once so
+    // existing indexes actually shrink.
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+    Ok(())
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -852,7 +895,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);
@@ -861,6 +904,72 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn migrates_v4_index_dropping_plain_text_segments() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "findside-migrate-v4-{}-{nanos}.sqlite",
+            std::process::id()
+        ));
+
+        {
+            let db = Db::open(&path).unwrap();
+            let folder = db.upsert_folder("/tmp/live").unwrap();
+            db.record_indexed(
+                folder,
+                "notes.txt",
+                Kind::Text,
+                10,
+                1,
+                &[segment("stored needle")],
+            )
+            .unwrap();
+            db.record_indexed(
+                folder,
+                "report.pdf",
+                Kind::Pdf,
+                10,
+                2,
+                &[segment("pdf needle")],
+            )
+            .unwrap();
+            db.conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+            assert_eq!(db.stats().unwrap().segments, 2);
+        }
+
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        assert_eq!(db.stats().unwrap().segments, 1);
+        assert_eq!(db.count_matches("stored").unwrap(), 0);
+        assert_eq!(db.count_matches("pdf").unwrap(), 1);
+        let text_version: i64 = db
+            .conn
+            .query_row(
+                "SELECT extractor_version FROM files WHERE kind = 'text'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(text_version, TEXT_EXTRACTOR_VERSION);
+
+        drop(db);
+        for suffix in ["", "wal", "shm"] {
+            let file = if suffix.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(format!("sqlite-{suffix}"))
+            };
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     #[test]
@@ -922,7 +1031,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         let has_source_location: i64 = db
             .conn

@@ -2,7 +2,7 @@
 
 pub mod db;
 mod ignore;
-mod scan;
+pub(crate) mod scan;
 
 pub use ignore::{DEFAULT_PATTERNS, Excludes};
 
@@ -335,7 +335,8 @@ pub fn run_with_cancel(
         // When requested, leave files that are already listed as problems
         // (skipped/error) untouched instead of re-processing them. An explicit
         // retry is the one path that opts back in.
-        if !retrying
+        if file.kind != Kind::Text
+            && !retrying
             && options.skip_problems
             && state
                 .as_ref()
@@ -353,6 +354,34 @@ pub fn run_with_cancel(
             && state.extractor_version == db::extractor_version(file.kind)
         {
             summary.unchanged += 1;
+            continue;
+        }
+
+        // Plain text is read live at search time. Indexing only records the
+        // metadata needed for folder counts and freshness checks.
+        if file.kind == Kind::Text {
+            if file.size == 0 {
+                db.record_status(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    Status::Skipped,
+                    Some("no extractable text"),
+                )?;
+                summary.skipped += 1;
+            } else {
+                db.record_indexed(
+                    folder_id,
+                    &relative,
+                    file.kind,
+                    file.size,
+                    file.mtime_ns,
+                    &[],
+                )?;
+                summary.indexed += 1;
+            }
             continue;
         }
 
@@ -538,6 +567,11 @@ mod tests {
         assert_eq!(first.indexed, 2);
         assert_eq!(first.errors, 0);
         assert_eq!(db.stats().unwrap().indexed, 2);
+        assert_eq!(
+            db.stats().unwrap().segments,
+            0,
+            "plain text is searched live, not stored"
+        );
 
         let second = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(second.indexed, 0);
@@ -706,7 +740,7 @@ mod tests {
         let folder = temp.0.join("documents");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("ok.txt"), "alpha").unwrap();
-        fs::write(folder.join("broken.txt"), "beta").unwrap();
+        fs::write(folder.join("broken.pdf"), "beta").unwrap();
 
         let db = Db::open_in_memory().unwrap();
         // `index::run` canonicalizes the folder; use the same id.
@@ -729,8 +763,8 @@ mod tests {
         run(&db, &base, &mut ignore).unwrap();
         db.record_status(
             folder_id,
-            "broken.txt",
-            Kind::Text,
+            "broken.pdf",
+            Kind::Pdf,
             4,
             1,
             Status::Error,
@@ -739,7 +773,7 @@ mod tests {
         .unwrap();
 
         // Make the problem file look changed; it still must not be re-indexed.
-        fs::write(folder.join("broken.txt"), "gamma").unwrap();
+        fs::write(folder.join("broken.pdf"), "gamma").unwrap();
 
         let options = Options {
             skip_problems: true,
@@ -754,7 +788,7 @@ mod tests {
         // The problem is preserved, not silently cleared.
         let problems = db.problems(10).unwrap();
         assert_eq!(problems.len(), 1);
-        assert!(problems[0].path.ends_with("broken.txt"));
+        assert!(problems[0].path.ends_with("broken.pdf"));
         assert_eq!(problems[0].status, Status::Error);
     }
 

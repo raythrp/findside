@@ -33,6 +33,8 @@ pub fn run(db_path: &Path) -> Result<()> {
     let tasks: Tasks = Arc::new(Mutex::new(HashMap::new()));
     let out: Output = Arc::new(Mutex::new(std::io::stdout()));
     let db_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let search_cache = Arc::new(search::live::Cache::default());
+    let search_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
 
     let stdin = std::io::stdin();
 
@@ -66,13 +68,37 @@ pub fn run(db_path: &Path) -> Result<()> {
             "ping" => emit(&out, json!({"id": id, "result": "pong"})),
             "shutdown" => {
                 cancel_all(&tasks);
+                if let Some(cancel) = search_cancel.lock().unwrap().take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 emit(&out, json!({"id": id, "result": "ok"}));
                 break;
             }
-            "search" => match do_search(&db_path, &db_gate, &params) {
-                Ok(result) => emit(&out, json!({"id": id, "result": result})),
-                Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
-            },
+            "search" => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if let Some(previous) = search_cancel.lock().unwrap().replace(Arc::clone(&cancel)) {
+                    previous.store(true, Ordering::Relaxed);
+                }
+
+                let out = out.clone();
+                let db_path = db_path.clone();
+                let db_gate = db_gate.clone();
+                let cache = search_cache.clone();
+                let request_id = id.clone();
+                std::thread::spawn(move || {
+                    let result = do_search(&db_path, &db_gate, &params, &cache, Some(&cancel));
+                    if cancel.load(Ordering::Relaxed) {
+                        emit(&out, json!({"id": request_id, "error": "search cancelled"}));
+                    } else {
+                        match result {
+                            Ok(result) => emit(&out, json!({"id": request_id, "result": result})),
+                            Err(err) => {
+                                emit(&out, json!({"id": request_id, "error": format!("{err:#}")}))
+                            }
+                        }
+                    }
+                });
+            }
             "status" => match do_status(&db_path, &db_gate, &params) {
                 Ok(result) => emit(&out, json!({"id": id, "result": result})),
                 Err(err) => emit(&out, json!({"id": id, "error": format!("{err:#}")})),
@@ -334,7 +360,13 @@ fn summary_json(summary: &index::Summary) -> Value {
     })
 }
 
-fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Value> {
+fn do_search(
+    db_path: &Path,
+    gate: &Arc<Mutex<()>>,
+    params: &Value,
+    cache: &search::live::Cache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value> {
     let started = Instant::now();
     let db = Db::open_shared(db_path, gate.clone())?;
     let query_text = params
@@ -351,7 +383,20 @@ fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
     } else {
         search::query::parse(query_text)?
     };
-    let hits = search::run(&db, &parsed, limit)?;
+    let exclude_patterns = params
+        .get("excludePatterns")
+        .and_then(Value::as_array)
+        .map(|patterns| {
+            patterns
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let options = search::live::Options::new(exclude_patterns);
+    let search_results = search::run(&db, &parsed, limit, &options, cache, cancel)?;
+    let hits = &search_results.hits;
 
     let results: Vec<Value> = hits
         .iter()
@@ -376,6 +421,10 @@ fn do_search(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
         "query": query_text,
         "count": results.len(),
         "elapsed_ms": started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        "live_text_partial": search_results.live.partial,
+        "live_text_note": search_results.live.note,
+        "live_text_scanned_bytes": search_results.live.scanned_bytes,
+        "live_text_candidates": search_results.live.candidates,
         "results": results,
     }))
 }

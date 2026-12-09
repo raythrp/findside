@@ -86,12 +86,20 @@ public actor PersistentEngine {
 
     // MARK: - Search / status / remove
 
-    public func search(_ query: String, limit: Int, prefixLast: Bool = true) async throws
-        -> SearchResponse
-    {
+    public func search(
+        _ query: String,
+        limit: Int,
+        prefixLast: Bool = true,
+        excludePatterns: [String] = []
+    ) async throws -> SearchResponse {
         let data = try await request(
             method: "search",
-            params: ["query": query, "limit": limit, "prefixLast": prefixLast]
+            params: [
+                "query": query,
+                "limit": limit,
+                "prefixLast": prefixLast,
+                "excludePatterns": excludePatterns,
+            ]
         )
         return try JSONDecoder().decode(SearchResponse.self, from: data)
     }

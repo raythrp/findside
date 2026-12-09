@@ -166,6 +166,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var isSearching = false
     @Published private(set) var searchError: String?
     @Published private(set) var elapsedMs = 0
+    /// Set when live plain-text search hit its walk/byte/time budget. The
+    /// result list is still usable, but it may be missing matches.
+    @Published private(set) var liveTextNote: String?
     @Published private(set) var status: StatusResponse?
     @Published private(set) var statusError: String?
     @Published private(set) var isLoadingStatus = false
@@ -427,6 +430,7 @@ final class AppModel: ObservableObject {
             isSearching = false
             searchError = nil
             elapsedMs = 0
+            liveTextNote = nil
             return
         }
         guard engine != nil || persistentEngine != nil else {
@@ -438,6 +442,7 @@ final class AppModel: ObservableObject {
         let composed = composedQuery
         isSearching = true
         searchError = nil
+        liveTextNote = nil
 
         searchTask = Task { [weak self] in
             if delay > .zero {
@@ -453,6 +458,9 @@ final class AppModel: ObservableObject {
                 }
                 hits = response.results
                 elapsedMs = response.elapsedMs
+                liveTextNote = response.liveTextPartial == true
+                    ? (response.liveTextNote ?? "Plain-text search was partial.")
+                    : nil
                 isSearching = false
                 searchError = nil
                 if let selection, !hits.contains(where: { $0.id == selection }) {
@@ -465,6 +473,7 @@ final class AppModel: ObservableObject {
                 hits = []
                 isSearching = false
                 searchError = error.localizedDescription
+                liveTextNote = nil
             }
         }
     }
@@ -474,12 +483,14 @@ final class AppModel: ObservableObject {
     private func performSearch(_ composed: String) async throws -> SearchResponse {
         if let persistentEngine {
             do {
-                return try await persistentEngine.search(composed, limit: 250)
+                return try await persistentEngine.search(
+                    composed, limit: 250, excludePatterns: excludePatterns)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 // The daemon may have exited; the one-shot CLI still works.
                 if let engine {
-                    return try await engine.search(composed, limit: 250)
+                    return try await engine.search(
+                        composed, limit: 250, excludePatterns: excludePatterns)
                 }
                 throw error
             }
@@ -487,7 +498,8 @@ final class AppModel: ObservableObject {
         guard let engine else {
             throw EngineError(engineError ?? "The findside engine is unavailable.")
         }
-        return try await engine.search(composed, limit: 250)
+        return try await engine.search(
+            composed, limit: 250, excludePatterns: excludePatterns)
     }
 
     private func performStatus() async throws -> StatusResponse {

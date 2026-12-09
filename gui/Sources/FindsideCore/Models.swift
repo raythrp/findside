@@ -44,12 +44,20 @@ public struct SearchResponse: Decodable, Sendable {
     public let count: Int
     public let elapsedMs: Int
     public let results: [SearchHit]
+    public let liveTextPartial: Bool?
+    public let liveTextNote: String?
+    public let liveTextScannedBytes: Int64?
+    public let liveTextCandidates: Int?
 
     enum CodingKeys: String, CodingKey {
         case query
         case count
         case elapsedMs = "elapsed_ms"
         case results
+        case liveTextPartial = "live_text_partial"
+        case liveTextNote = "live_text_note"
+        case liveTextScannedBytes = "live_text_scanned_bytes"
+        case liveTextCandidates = "live_text_candidates"
     }
 }
 

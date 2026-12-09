@@ -55,10 +55,14 @@ public struct Engine: Sendable {
         return nil
     }
 
-    public func search(_ query: String, limit: Int) async throws -> SearchResponse {
-        let result = try await run(
-            ["search", query, "--limit", String(limit), "--prefix-last", "--json"]
-        )
+    public func search(
+        _ query: String,
+        limit: Int,
+        excludePatterns: [String] = []
+    ) async throws -> SearchResponse {
+        var arguments = ["search", query, "--limit", String(limit), "--prefix-last", "--json"]
+        arguments += excludeArguments(excludePatterns)
+        let result = try await run(arguments)
         try ensureSuccess(result)
         guard !result.stdout.isEmpty else {
             throw EngineError("The engine returned no search results.")

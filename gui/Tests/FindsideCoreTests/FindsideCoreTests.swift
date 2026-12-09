@@ -86,6 +86,28 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(hit.sourceLocation, "Sheet1, row 42")
     }
 
+    func testDecodesPartialLiveTextWarning() throws {
+        let json = """
+            {"query":"invoice","count":0,"elapsed_ms":9,
+             "live_text_partial":true,
+             "live_text_note":"Plain-text search stopped after 64 MB; results may be incomplete.",
+             "live_text_scanned_bytes":67108864,"live_text_candidates":812,
+             "results":[]}
+            """
+        let response = try JSONDecoder().decode(SearchResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.liveTextPartial, true)
+        XCTAssertEqual(response.liveTextScannedBytes, 67_108_864)
+        XCTAssertEqual(response.liveTextCandidates, 812)
+        XCTAssertTrue(response.liveTextNote?.contains("64 MB") == true)
+    }
+
+    func testDecodesCompleteSearchWithoutLiveTextFields() throws {
+        let json = #"{"query":"invoice","count":0,"elapsed_ms":2,"results":[]}"#
+        let response = try JSONDecoder().decode(SearchResponse.self, from: Data(json.utf8))
+        XCTAssertNil(response.liveTextPartial)
+        XCTAssertNil(response.liveTextNote)
+    }
+
     func testDecodesEmptyStatusWhenIndexIsMissing() throws {
         let json = #"{"index":"/tmp/index.sqlite","exists":false}"#
         let status = try JSONDecoder().decode(StatusResponse.self, from: Data(json.utf8))

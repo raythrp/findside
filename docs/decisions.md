@@ -61,7 +61,9 @@ images, and transcribes media. Search only queries the index.
 Index-time work also makes results stable and repeatable.
 
 **Cost.** Results are only as fresh as the last index pass. There is no filesystem watcher;
-freshness comes from incremental reindex on app open or an explicit reindex.
+freshness comes from incremental reindex on app open or an explicit reindex. Amended by ADR-26:
+plain text is now read live at search time, while slow extraction (OCR, PDF, Office, Speech) still
+happens only at index time.
 
 ## ADR-6: Video support is native containers only, with frame OCR
 
@@ -193,6 +195,8 @@ matches are ordered ahead of content-only matches. `name:term` scopes a term to 
 named `invoice.pdf` whose text mentions 2024. Keeping both fields in one FTS row preserves normal
 AND semantics and lets bm25 weight the filename column. Name-only rows keep broken and skipped
 files discoverable by name, which is usually what a user wants when a file cannot be parsed.
+Amended by ADR-26: plain-text rows no longer get synthetic name-only segments; the live walker
+matches their filenames instead.
 
 **Cost.** The basename is repeated once per content segment, which is negligible at the 10k-file
 scale. The FTS table is rebuilt during the v1 → v2 migration instead of incrementally altered.
@@ -535,3 +539,35 @@ no problems exist and opens the same **Problems** sheet; `ProblemsSheet` shows *
 offers Refresh. Sidebar status + indexing summaries remain in the footer. Existing sheet retry,
 scope, filtering, cancellation + problem behavior is unchanged. `CommandGroup(after: .help)` adds
 without removing system Help items.
+
+## ADR-26: Plain text is searched live; only extracted media is stored
+
+**Decision.** Plain-text files (`.txt`, Markdown, source code, logs, CSV/TSV metadata) stay in
+`files` for counts and freshness, but their contents are no longer copied into `segments`. Every
+search walks the indexed folder roots, reusing the indexer's exclusions (hidden, `~$*`, built-ins,
+Settings globs, `.findsideignore`, no symlinks), and matches text files from disk. Matches from the
+walk are merged with the stored FTS hits for PDF, Office, image, audio, and video content.
+
+The live matcher mirrors the FTS grammar: case- and diacritic-insensitive tokens, AND terms,
+phrases, a prefix on the final term, negations, `name:` scoping, `type:`, `after:`/`before:`, and
+`folder:`. `name:`-only queries still walk for filenames but do not read file bodies.
+
+A per-query budget bounds the walk: **64 MB read or 1 second**, whichever comes first, with a
+64 MB process-local cache keyed by `(path, size, mtime_ns)`. Cache contents never persist. When a
+budget, unreadable file, or oversized file truncates the walk, the CLI prints an explicit note and
+`--json`/RPC responses set `live_text_partial` plus `live_text_note`; the app shows a **Partial
+text search** warning. Matches are never dropped silently.
+
+Schema v5 deletes stored text segments, rebuilds the external-content FTS table, and vacuums once.
+`TEXT_EXTRACTOR_VERSION` moves to 2 so existing text rows are reconciled without re-reading.
+Search RPC/CLI accept exclude patterns so live walks honor Settings; the daemon runs searches in a
+cancellable worker so a long walk does not block `ping` or `status`.
+
+**Why.** On a representative index, 223 plain-text files held 7.9 MB of duplicated content and
+18 MB of FTS postings. The filesystem is already the authority for that text, so copying it adds
+staleness (edited files need a reindex) and disk use. Extracted OCR/transcripts must stay stored
+because reproducing them is slow and permission-bound.
+
+**Cost.** Search now touches the filesystem, so first-query latency depends on folder size and
+disk state; the cache and budget bound it. A live text hit has no stored `source_location`.
+Very large folders can exceed the walk budget, which is reported instead of hidden.

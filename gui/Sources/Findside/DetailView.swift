@@ -349,6 +349,13 @@ struct DetailView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
+
+                if let note = model.liveTextNote {
+                    Label("Partial text search", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help(note)
+                }
             } else if let status = model.status {
                 Text(
                     "\(status.files.indexed.formatted()) of "

@@ -1,7 +1,8 @@
 //! Directory walking for the indexer.
 
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 
 use walkdir::WalkDir;
 
@@ -34,6 +35,27 @@ pub struct Scan {
     pub errors: Vec<(PathBuf, String)>,
     /// Entries skipped by exclusion rules. A pruned directory counts as one.
     pub excluded: usize,
+    /// A walk stopped by cancellation, time, or entry limits. Callers must not
+    /// treat a truncated walk as a complete view of the folder.
+    pub truncated: bool,
+}
+
+/// Optional guard for a bounded walk. A stopped guard prunes the walk and
+/// marks the scan as truncated.
+pub struct WalkControl<'a> {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<&'a AtomicBool>,
+    pub max_entries: Option<usize>,
+}
+
+impl WalkControl<'_> {
+    fn stopped(&self) -> bool {
+        self.cancel
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
 }
 
 /// Collect supported files under `root`, skipping hidden and excluded entries.
@@ -44,15 +66,34 @@ pub struct Scan {
 /// the user can see why content is missing. Excluded directories are pruned
 /// before walking inside them, so `node_modules` stays cheap to skip.
 pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
+    collect_with(root, excludes, |_| true, None)
+}
+
+/// Collect only plain-text files. Used by live search, which never reads
+/// stored text segments.
+pub fn collect_text(root: &Path, excludes: &Excludes, control: Option<&WalkControl<'_>>) -> Scan {
+    collect_with(root, excludes, |kind| kind == Kind::Text, control)
+}
+
+fn collect_with(
+    root: &Path,
+    excludes: &Excludes,
+    keep: impl Fn(Kind) -> bool,
+    control: Option<&WalkControl<'_>>,
+) -> Scan {
     let mut files = Vec::new();
     let mut placeholders = Vec::new();
     let mut errors = Vec::new();
     let mut excluded = 0;
+    let mut truncated = false;
 
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
+            if control.is_some_and(WalkControl::stopped) {
+                return false;
+            }
             if entry.depth() == 0 {
                 return true;
             }
@@ -72,7 +113,14 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
             true
         });
 
-    for entry in walker {
+    for (index, entry) in walker.enumerate() {
+        if let Some(control) = control
+            && (control.stopped() || control.max_entries.is_some_and(|max| index >= max))
+        {
+            truncated = true;
+            break;
+        }
+
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -98,6 +146,9 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
             let Some(kind) = placeholder_kind(path) else {
                 continue;
             };
+            if !keep(kind) {
+                continue;
+            }
             let (size, mtime_ns) = match file_info(&entry) {
                 Ok(info) => info,
                 Err(err) => {
@@ -116,6 +167,9 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
             let Some(kind) = extract::classify(path) else {
                 continue;
             };
+            if !keep(kind) {
+                continue;
+            }
             kind
         };
 
@@ -136,6 +190,10 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
         });
     }
 
+    if control.is_some_and(WalkControl::stopped) {
+        truncated = true;
+    }
+
     files.sort_by(|a, b| a.relative.cmp(&b.relative));
     placeholders.sort_by(|a, b| a.relative.cmp(&b.relative));
     Scan {
@@ -143,6 +201,7 @@ pub fn collect(root: &Path, excludes: &Excludes) -> Scan {
         placeholders,
         errors,
         excluded,
+        truncated,
     }
 }
 
@@ -189,7 +248,7 @@ fn placeholder_kind(path: &Path) -> Option<Kind> {
 
 /// Add an actionable hint to permission failures. The responsible process may
 /// be Terminal or the app bundle, so the wording covers both.
-pub(super) fn describe_io_error(err: &std::io::Error) -> String {
+pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         format!(
             "{err} (grant access in System Settings → Privacy & Security → \
