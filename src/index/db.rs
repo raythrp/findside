@@ -43,7 +43,7 @@ fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     db_path.with_file_name(format!("{name}-{suffix}"))
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Bump a version when its extractor starts producing different segments.
 /// Existing rows default to 0, so only extractors that actually changed need
@@ -104,33 +104,26 @@ CREATE TABLE IF NOT EXISTS segments (
     source  TEXT NOT NULL DEFAULT '',
     source_location TEXT NOT NULL DEFAULT '',
     name    TEXT NOT NULL,
-    text    TEXT NOT NULL
+    text_start INTEGER,
+    text_len   INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS segments_file ON segments(file_id);
 
+CREATE TABLE IF NOT EXISTS segment_blobs (
+    file_id   INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    codec     TEXT NOT NULL,
+    raw_bytes INTEGER NOT NULL,
+    data      BLOB NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
     name,
     text,
-    content='segments',
-    content_rowid='id',
+    content='',
+    contentless_delete=1,
     tokenize='unicode61 remove_diacritics 2'
 );
-
-CREATE TRIGGER IF NOT EXISTS segments_ai AFTER INSERT ON segments BEGIN
-    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS segments_ad AFTER DELETE ON segments BEGIN
-    INSERT INTO segments_fts(segments_fts, rowid, name, text)
-    VALUES ('delete', old.id, old.name, old.text);
-END;
-
-CREATE TRIGGER IF NOT EXISTS segments_au AFTER UPDATE ON segments BEGIN
-    INSERT INTO segments_fts(segments_fts, rowid, name, text)
-    VALUES ('delete', old.id, old.name, old.text);
-    INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
-END;
 "#;
 
 const FTS_SCHEMA: &str = r#"
@@ -156,6 +149,16 @@ CREATE TRIGGER segments_au AFTER UPDATE ON segments BEGIN
     VALUES ('delete', old.id, old.name, old.text);
     INSERT INTO segments_fts(rowid, name, text) VALUES (new.id, new.name, new.text);
 END;
+"#;
+
+const CONTENTLESS_FTS_SCHEMA: &str = r#"
+CREATE VIRTUAL TABLE segments_fts USING fts5(
+    name,
+    text,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 remove_diacritics 2'
+);
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,19 +296,29 @@ impl Db {
                 migrate_v2_to_v3(&conn)?;
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
+                migrate_v5_to_v6(&conn)?;
             }
             2 => {
                 migrate_v2_to_v3(&conn)?;
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
+                migrate_v5_to_v6(&conn)?;
             }
             3 => {
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
+                migrate_v5_to_v6(&conn)?;
             }
-            4 => migrate_v4_to_v5(&conn)?,
+            4 => {
+                migrate_v4_to_v5(&conn)?;
+                migrate_v5_to_v6(&conn)?;
+            }
+            5 => migrate_v5_to_v6(&conn)?,
             _ => {}
         }
+        // Repair indexes built by an early v6 that left the old `text` column
+        // behind. Harmless for current v6 databases, which have no such column.
+        repair_legacy_text_column(&conn)?;
 
         Ok(Self {
             conn,
@@ -396,12 +409,18 @@ impl Db {
             None,
             extractor_version(kind),
         )?;
-        tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
+        delete_file_text(&tx, id)?;
         // Keep the filename searchable even when the file produced no text.
+        let name = file_name(path);
         tx.execute(
-            "INSERT INTO segments (file_id, seq, start, source, name, text)
-             VALUES (?1, -1, NULL, '', ?2, '')",
-            params![id, file_name(path)],
+            "INSERT INTO segments (file_id, seq, start, source, name, text_start, text_len)
+             VALUES (?1, -1, NULL, '', ?2, NULL, NULL)",
+            params![id, name],
+        )?;
+        let segment_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, '')",
+            params![segment_id, name],
         )?;
         tx.commit()?;
         Ok(id)
@@ -433,14 +452,30 @@ impl Db {
             Some(super::now()),
             extractor_version(kind),
         )?;
-        tx.execute("DELETE FROM segments WHERE file_id = ?1", [id])?;
-        {
+        delete_file_text(&tx, id)?;
+        if !segments.is_empty() {
+            // One blob per file so repeated values in long spreadsheets share a
+            // compression window. Segment rows keep byte ranges into it.
+            let texts = segments
+                .iter()
+                .map(|segment| segment.text.clone())
+                .collect::<Vec<_>>();
+            let encoded = super::blob::encode(&texts)?;
+            tx.execute(
+                "INSERT INTO segment_blobs (file_id, codec, raw_bytes, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, encoded.codec, encoded.raw_bytes, encoded.data],
+            )?;
+
             let name = file_name(path);
             let mut insert = tx.prepare(
-                "INSERT INTO segments (file_id, seq, start, source, source_location, name, text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO segments
+                     (file_id, seq, start, source, source_location, name, text_start, text_len)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
-            for (seq, segment) in segments.iter().enumerate() {
+            let mut postings =
+                tx.prepare("INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, ?3)")?;
+            for (seq, (segment, (start, len))) in segments.iter().zip(&encoded.ranges).enumerate() {
                 insert.execute(params![
                     id,
                     seq as i64,
@@ -448,8 +483,10 @@ impl Db {
                     segment.source.map(|source| source.as_str()).unwrap_or(""),
                     segment.source_location.as_deref().unwrap_or(""),
                     name,
-                    segment.text
+                    start,
+                    len
                 ])?;
+                postings.execute(params![tx.last_insert_rowid(), name, segment.text])?;
             }
         }
         tx.commit()?;
@@ -468,9 +505,30 @@ impl Db {
 
     pub fn delete_file(&self, file_id: i64) -> Result<()> {
         let _guard = self.write_guard();
-        self.conn
-            .execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        delete_file_text(&tx, file_id)?;
+        tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Read the compressed blob backing one file's segment text.
+    pub(crate) fn segment_blob(&self, file_id: i64) -> Result<Option<(String, i64, Vec<u8>)>> {
+        let blob = self
+            .conn
+            .query_row(
+                "SELECT codec, raw_bytes, data FROM segment_blobs WHERE file_id = ?1",
+                [file_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(blob)
     }
 
     /// Permanently remove a folder and all indexed data for it, then compact
@@ -519,20 +577,30 @@ impl Db {
             |row| row.get(0),
         )?;
 
+        // Contentless FTS5 has no content table to rebuild from, so delete the
+        // postings explicitly before the segment rows disappear.
+        tx.execute(
+            "DELETE FROM segments_fts WHERE rowid IN (
+                 SELECT s.id FROM segments s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE f.folder_id = ?1
+             )",
+            [id],
+        )?;
         // Explicit order; ON DELETE CASCADE also covers these.
         tx.execute(
             "DELETE FROM segments WHERE file_id IN (SELECT id FROM files WHERE folder_id = ?1)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM segment_blobs WHERE file_id IN (SELECT id FROM files WHERE folder_id = ?1)",
             [id],
         )?;
         tx.execute("DELETE FROM files WHERE folder_id = ?1", [id])?;
         tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
         tx.commit()?;
 
-        // Reconcile external-content FTS5 and free freed pages/WAL space.
-        self.conn.execute(
-            "INSERT INTO segments_fts(segments_fts) VALUES('rebuild')",
-            [],
-        )?;
+        // Free freed pages/WAL space.
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
 
@@ -767,6 +835,126 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Remove a file's old segments, blob, and FTS postings. Contentless FTS5 has
+/// no triggers, so postings must be deleted while the segment ids still exist.
+fn delete_file_text(conn: &Connection, file_id: i64) -> Result<()> {
+    conn.execute(
+        "DELETE FROM segments_fts WHERE rowid IN (SELECT id FROM segments WHERE file_id = ?1)",
+        [file_id],
+    )?;
+    conn.execute("DELETE FROM segments WHERE file_id = ?1", [file_id])?;
+    conn.execute("DELETE FROM segment_blobs WHERE file_id = ?1", [file_id])?;
+    Ok(())
+}
+
+/// Move all segment text into compressed per-file blobs and rebuild the FTS
+/// table as contentless. Snippets are generated in Rust from decoded blobs.
+fn migrate_v5_to_v6(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS segments_ai;
+         DROP TRIGGER IF EXISTS segments_ad;
+         DROP TRIGGER IF EXISTS segments_au;
+         ALTER TABLE segments ADD COLUMN text_start INTEGER;
+         ALTER TABLE segments ADD COLUMN text_len INTEGER;
+         CREATE TABLE IF NOT EXISTS segment_blobs (
+             file_id   INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+             codec     TEXT NOT NULL,
+             raw_bytes INTEGER NOT NULL,
+             data      BLOB NOT NULL
+         );",
+    )?;
+
+    // Read every segment before dropping the old FTS table. Grouping in Rust
+    // gives one compression window per file, which matters most for sheets.
+    let rows = {
+        let mut statement =
+            tx.prepare("SELECT id, file_id, name, text FROM segments ORDER BY file_id, id")?;
+        let mapped = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut postings = Vec::with_capacity(rows.len());
+    let mut index = 0;
+    while index < rows.len() {
+        let file_id = rows[index].1;
+        let start = index;
+        while index < rows.len() && rows[index].1 == file_id {
+            index += 1;
+        }
+        let group = &rows[start..index];
+        let texts = group
+            .iter()
+            .map(|(_, _, _, text)| text.clone())
+            .collect::<Vec<_>>();
+        let encoded = super::blob::encode(&texts)?;
+        tx.execute(
+            "INSERT INTO segment_blobs (file_id, codec, raw_bytes, data)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![file_id, encoded.codec, encoded.raw_bytes, encoded.data],
+        )?;
+
+        let mut update =
+            tx.prepare("UPDATE segments SET text_start = ?1, text_len = ?2 WHERE id = ?3")?;
+        for ((id, _, name, text), (range_start, range_len)) in group.iter().zip(&encoded.ranges) {
+            if text.is_empty() {
+                update.execute(params![Option::<i64>::None, Option::<i64>::None, id])?;
+            } else {
+                update.execute(params![range_start, range_len, id])?;
+            }
+            postings.push((*id, name.clone(), text.clone()));
+        }
+    }
+
+    // The old external-content table still references `segments.text`; remove
+    // it before dropping the column. Text now lives only in segment_blobs.
+    tx.execute_batch("DROP TABLE IF EXISTS segments_fts;")?;
+    tx.execute_batch("ALTER TABLE segments DROP COLUMN text;")?;
+    tx.execute_batch(CONTENTLESS_FTS_SCHEMA)?;
+    {
+        let mut insert =
+            tx.prepare("INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, ?3)")?;
+        for (id, name, text) in postings {
+            insert.execute(params![id, name, text])?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 6)?;
+    tx.commit()?;
+
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+    Ok(())
+}
+
+/// Drop a leftover `text` column from an early v6 index and release its
+/// pages. Current v6 stores text only in `segment_blobs`.
+fn repair_legacy_text_column(conn: &Connection) -> Result<()> {
+    let has_text: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('segments') WHERE name = 'text'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_text == 0 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS segments_ai;
+         DROP TRIGGER IF EXISTS segments_ad;
+         DROP TRIGGER IF EXISTS segments_au;
+         ALTER TABLE segments DROP COLUMN text;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         VACUUM;",
+    )?;
+    Ok(())
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -895,7 +1083,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);
@@ -918,28 +1106,51 @@ mod tests {
         ));
 
         {
-            let db = Db::open(&path).unwrap();
-            let folder = db.upsert_folder("/tmp/live").unwrap();
-            db.record_indexed(
-                folder,
-                "notes.txt",
-                Kind::Text,
-                10,
-                1,
-                &[segment("stored needle")],
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA user_version = 4;
+                 CREATE TABLE folders (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT NOT NULL UNIQUE,
+                     added_at INTEGER NOT NULL,
+                     last_indexed_at INTEGER
+                 );
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY,
+                     folder_id INTEGER NOT NULL REFERENCES folders(id),
+                     path TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     mtime_ns INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     skip_reason TEXT,
+                     indexed_at INTEGER,
+                     extractor_version INTEGER NOT NULL DEFAULT 0,
+                     UNIQUE(folder_id, path)
+                 );
+                 CREATE TABLE segments (
+                     id INTEGER PRIMARY KEY,
+                     file_id INTEGER NOT NULL REFERENCES files(id),
+                     seq INTEGER NOT NULL,
+                     start REAL,
+                     source TEXT NOT NULL DEFAULT '',
+                     source_location TEXT NOT NULL DEFAULT '',
+                     name TEXT NOT NULL,
+                     text TEXT NOT NULL
+                 );
+                 INSERT INTO folders (id, path, added_at) VALUES (1, '/tmp/live', 0);
+                 INSERT INTO files
+                     (id, folder_id, path, name, kind, size, mtime_ns, status)
+                 VALUES
+                     (1, 1, 'notes.txt', 'notes.txt', 'text', 10, 1, 'indexed'),
+                     (2, 1, 'report.pdf', 'report.pdf', 'pdf', 10, 2, 'indexed');
+                 INSERT INTO segments (file_id, seq, start, source, name, text)
+                 VALUES
+                     (1, 0, NULL, '', 'notes.txt', 'stored needle'),
+                     (2, 0, NULL, '', 'report.pdf', 'pdf needle');",
             )
             .unwrap();
-            db.record_indexed(
-                folder,
-                "report.pdf",
-                Kind::Pdf,
-                10,
-                2,
-                &[segment("pdf needle")],
-            )
-            .unwrap();
-            db.conn.execute_batch("PRAGMA user_version = 4;").unwrap();
-            assert_eq!(db.stats().unwrap().segments, 2);
         }
 
         let db = Db::open(&path).unwrap();
@@ -947,7 +1158,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(db.stats().unwrap().segments, 1);
         assert_eq!(db.count_matches("stored").unwrap(), 0);
         assert_eq!(db.count_matches("pdf").unwrap(), 1);
@@ -960,6 +1171,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(text_version, TEXT_EXTRACTOR_VERSION);
+        // The PDF text moved into a compressed blob and still decodes.
+        let (codec, raw_bytes, data): (String, i64, Vec<u8>) = db
+            .conn
+            .query_row(
+                "SELECT codec, raw_bytes, data FROM segment_blobs WHERE file_id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let (start, len): (i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT text_start, text_len FROM segments WHERE file_id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            super::super::blob::decode_segment(&codec, raw_bytes, &data, start, len).unwrap(),
+            "pdf needle"
+        );
 
         drop(db);
         for suffix in ["", "wal", "shm"] {
@@ -1031,7 +1263,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let has_source_location: i64 = db
             .conn
@@ -1091,7 +1323,7 @@ mod tests {
         let source_location: String = db
             .conn
             .query_row(
-                "SELECT source_location FROM segments WHERE text != ''",
+                "SELECT source_location FROM segments WHERE text_len IS NOT NULL",
                 [],
                 |row| row.get(0),
             )

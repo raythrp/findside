@@ -6,10 +6,12 @@
 //! are merged with one ranking order.
 
 pub mod live;
+pub(crate) mod r#match;
 pub mod query;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
@@ -20,8 +22,6 @@ use crate::index::Db;
 use crate::pipeline::Source;
 
 pub use query::Query;
-
-const SNIPPET_TOKENS: i64 = 16;
 
 /// Control characters keep FTS highlight markers from colliding with text
 /// that already contains brackets. The CLI renders them as brackets; the GUI
@@ -113,7 +113,13 @@ pub fn run_indexed(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
         .as_deref()
         .context("query has no search terms")?;
 
-    let mut params = vec![Value::Text(match_expr.to_string())];
+    let mut params = vec![
+        Value::Text(match_expr.to_string()),
+        query
+            .name_match_expr
+            .as_ref()
+            .map_or(Value::Null, |expr| Value::Text(expr.clone())),
+    ];
     let mut filters = vec!["(f.status = 'indexed' OR s.seq = -1)".to_string()];
 
     if !query.kinds.is_empty() {
@@ -157,17 +163,28 @@ pub fn run_indexed(db: &Db, query: &Query, limit: usize) -> Result<Vec<Hit>> {
     params.push(Value::Integer(limit as i64));
     let limit_param = params.len();
 
+    // Contentless FTS5 still ranks with bm25, but cannot generate snippets or
+    // highlighted names. The best row per file is selected here, then its
+    // compressed segment text is decoded for highlighting in Rust.
     let sql = format!(
         r#"
 WITH hits AS (
     SELECT s.file_id,
+           s.id AS segment_id,
            s.start,
            s.source,
            s.source_location,
-           snippet(segments_fts, 1, char(1), char(2), '…', {SNIPPET_TOKENS}) AS snippet,
-           highlight(segments_fts, 0, char(1), char(2)) AS name_highlight,
+           s.name,
+           s.text_start,
+           s.text_len,
            bm25(segments_fts, 12.0, 1.0) AS score,
-           instr(highlight(segments_fts, 0, char(1), char(2)), char(1)) > 0 AS name_match
+           CASE WHEN ?2 IS NULL THEN 0
+                ELSE EXISTS(
+                    SELECT 1 FROM segments_fts name_fts
+                    WHERE name_fts.rowid = s.id
+                      AND name_fts.segments_fts MATCH ?2
+                )
+           END AS name_match
     FROM segments_fts
     JOIN segments s ON s.id = segments_fts.rowid
     JOIN files f ON f.id = s.file_id
@@ -183,18 +200,20 @@ best AS (
     FROM hits
 )
 SELECT b.file_id,
+       b.segment_id,
        b.start,
        b.source,
-       b.snippet,
-       b.name_highlight,
+       b.source_location,
+       b.name,
+       b.text_start,
+       b.text_len,
        b.name_match,
        b.score,
        f.path,
        d.path,
        f.kind,
        COALESCE(date(f.mtime_ns / 1000000000, 'unixepoch'), ''),
-       f.name,
-       b.source_location
+       f.name
 FROM best b
 JOIN files f ON f.id = b.file_id
 JOIN folders d ON d.id = f.folder_id
@@ -211,45 +230,69 @@ LIMIT ?{limit_param}
         .context("could not prepare search query")?;
     let rows = statement.query_map(params_from_iter(params.iter()), |row| {
         Ok((
-            row.get::<_, Option<f64>>(1)?,
-            row.get::<_, String>(2)?,
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<f64>>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)? != 0,
-            row.get::<_, f64>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, String>(9)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, i64>(8)? != 0,
+            row.get::<_, f64>(9)?,
             row.get::<_, String>(10)?,
             row.get::<_, String>(11)?,
             row.get::<_, String>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, String>(14)?,
         ))
     })?;
 
     let mut hits = Vec::new();
+    let mut blobs: HashMap<i64, Option<Arc<Vec<u8>>>> = HashMap::new();
     for row in rows {
         let (
+            file_id,
             start,
             source,
-            snippet,
-            name_highlight,
-            name_match,
+            location,
+            name,
+            text_start,
+            text_len,
+            sql_name_match,
             score,
             relative,
             folder,
             kind,
             modified,
-            name,
-            location,
+            _file_name,
         ) = row?;
         let kind = Kind::from_key(&kind)
             .with_context(|| format!("index contains an unknown file kind: {kind}"))?;
 
-        // A filename-only match still produces a snippet window of unhighlighted
-        // text. Suppress it so a media name match does not look like the first
-        // sentence is the entire transcript.
-        let content_match = snippet.contains(HIGHLIGHT_OPEN);
-        let snippet = collapse_whitespace(&snippet);
+        let text = segment_text(db, file_id, text_start, text_len, &mut blobs)?;
+        let found = r#match::analyze(&text, &name, query);
+
+        // Contentless FTS cannot tell us where a match landed, so the shared
+        // matcher supplies the highlight ranges. If its tokenizer disagrees
+        // with FTS on an exotic input, keep the hit and fall back to the SQL
+        // name-match signal instead of dropping it.
+        let (matched, name_highlight, snippet, content_match) = match found {
+            Some(found) => (
+                found.matched,
+                r#match::highlight_name(&name, &found.name_ranges),
+                r#match::snippet(&text, &found.content_ranges),
+                found.content_match(),
+            ),
+            None => {
+                let matched = if sql_name_match {
+                    MatchSource::Name
+                } else {
+                    MatchSource::Content
+                };
+                (matched, name.clone(), None, !sql_name_match)
+            }
+        };
+
         hits.push(Hit {
             path: Path::new(&folder).join(&relative),
             name,
@@ -260,17 +303,40 @@ LIMIT ?{limit_param}
             source_location: content_match
                 .then_some(location)
                 .filter(|location| !location.is_empty()),
-            snippet: (content_match && !snippet.is_empty()).then_some(snippet),
+            snippet,
             name_highlight,
-            matched: if name_match {
-                MatchSource::Name
-            } else {
-                MatchSource::Content
-            },
+            matched,
             score,
         });
     }
     Ok(hits)
+}
+
+/// Decode one segment from its file's compressed blob, caching the decoded
+/// blob for the duration of one search so multi-segment files decompress once.
+fn segment_text(
+    db: &Db,
+    file_id: i64,
+    start: Option<i64>,
+    len: Option<i64>,
+    cache: &mut HashMap<i64, Option<Arc<Vec<u8>>>>,
+) -> Result<String> {
+    let (Some(start), Some(len)) = (start, len) else {
+        return Ok(String::new());
+    };
+    let raw = cache.entry(file_id).or_insert_with(|| {
+        db.segment_blob(file_id)
+            .ok()
+            .flatten()
+            .and_then(|(codec, raw_bytes, data)| {
+                crate::index::blob::decode_blob(&codec, raw_bytes, &data).ok()
+            })
+            .map(Arc::new)
+    });
+    match raw {
+        Some(bytes) => crate::index::blob::text_range(bytes, start, len),
+        None => Ok(String::new()),
+    }
 }
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {

@@ -24,6 +24,10 @@ pub struct Query {
     /// Structured terms used by live plain-text search. FTS uses `match_expr`;
     /// both are built from the same parsed input.
     pub terms: Vec<Term>,
+    /// FTS expression matching any positive term in the name column only.
+    /// Used to detect filename matches without the `highlight()` helper, which
+    /// contentless FTS tables cannot provide.
+    pub name_match_expr: Option<String>,
     pub kinds: Vec<Kind>,
     pub after: Option<String>,
     pub before: Option<String>,
@@ -168,6 +172,7 @@ fn parse_with(input: &str, prefix_mode: PrefixMode) -> Result<Query> {
         expression.push_str(&term);
     }
     query.match_expr = Some(expression);
+    query.name_match_expr = name_match_expr(&query.terms);
     Ok(query)
 }
 
@@ -338,6 +343,21 @@ fn is_date(value: &str) -> bool {
     let month = value[5..7].parse::<u32>().unwrap_or(0);
     let day = value[8..10].parse::<u32>().unwrap_or(0);
     (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn name_match_expr(terms: &[Term]) -> Option<String> {
+    let parts = terms
+        .iter()
+        .filter(|term| !term.negated)
+        .filter_map(|term| {
+            let mut text = term.text.clone();
+            if term.prefix {
+                text.push('*');
+            }
+            fts_term(&text, term.phrase).map(|term| format!("name : ({term})"))
+        })
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| parts.join(" OR "))
 }
 
 /// Build the structured form used by live search. Mirrors [`fts_term`]:

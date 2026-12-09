@@ -1,5 +1,6 @@
 //! Indexing orchestration: walk a folder, extract each file, write the index.
 
+pub(crate) mod blob;
 pub mod db;
 mod ignore;
 pub(crate) mod scan;

@@ -73,6 +73,7 @@ objc2-pdf-kit = { version = "0.3", default-features = false, features = [
     "PDFPage",
     "objc2-core-graphics",
 ] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 unicode-normalization = "0.1"
 objc2-speech = { version = "0.3", default-features = false, features = [
     "std",
