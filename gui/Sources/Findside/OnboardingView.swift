@@ -43,13 +43,19 @@ struct OnboardingView: View {
             HStack {
                 Button { model.onboardingBack() } label: { Label("Back", systemImage: "chevron.left") }
                     .disabled(model.onboardingStep == 0)
+                if model.onboardingStep < 2 {
+                    Button("Skip") { model.finishOnboarding() }
+                }
                 Spacer()
                 Text("Step \(model.onboardingStep + 1) of 3").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if model.onboardingStep < 2 {
                     Button { model.onboardingNext() } label: { Label("Next", systemImage: "chevron.right") }
                         .keyboardShortcut(.rightArrow, modifiers: [])
-                        .disabled(model.onboardingStep == 0 && model.onboardingSelectedFolders.isEmpty)
+                        .disabled(
+                            (model.onboardingStep == 0 && model.onboardingSelectedFolders.isEmpty)
+                                || (model.onboardingStep == 1 && model.isEstimatingOnboarding)
+                        )
                 } else {
                     Button("Start") { model.finishOnboarding() }
                         .buttonStyle(.borderedProminent)
@@ -63,7 +69,7 @@ struct OnboardingView: View {
 
     private var folderSelection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Pick folders you need to search the file contents.").font(.title2.weight(.semibold))
+            Text("Choose folders to index. Search filenames and contents on this Mac.").font(.title2.weight(.semibold))
 
             Button { model.chooseOnboardingFolders() } label: {
                 Label("Choose Folders…", systemImage: "folder.badge.plus")
@@ -104,6 +110,7 @@ struct OnboardingView: View {
                                 Spacer()
                                 Button { model.removeOnboardingFolder(url) } label: { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(url.lastPathComponent)")
                             }
                         }
                     }

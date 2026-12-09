@@ -30,6 +30,7 @@ struct HighlightedText: View {
 enum KindAppearance {
     static func symbol(for kind: String) -> String {
         switch kind {
+        case "all": "square.grid.2x2"
         case "text": "doc.text"
         case "pdf": "doc.richtext"
         case "word": "doc.text.fill"
@@ -55,19 +56,27 @@ enum KindAppearance {
         default: kind.capitalized
         }
     }
+}
 
-    static func color(for kind: String) -> Color {
-        switch kind {
-        case "text": .secondary
-        case "pdf": .red
-        case "word": .blue
-        case "sheet": .green
-        case "slides": .orange
-        case "image": .purple
-        case "audio": .pink
-        case "video": .indigo
-        default: .secondary
+struct ResultBadge: View {
+    let title: String
+    var symbol: String?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+            }
+            Text(title)
         }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.secondary.opacity(0.12)))
     }
 }
 
@@ -75,62 +84,29 @@ struct HitRow: View {
     let hit: SearchHit
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .top, spacing: 12) {
             Image(systemName: KindAppearance.symbol(for: hit.kind))
-                .font(.system(size: 20))
-                .foregroundStyle(KindAppearance.color(for: hit.kind))
+                .font(.system(size: 19))
+                .foregroundStyle(.secondary)
                 .frame(width: 26, height: 24)
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    HighlightedText(raw: hit.nameHighlight)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 4) {
+                HighlightedText(raw: hit.nameHighlight)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-                    if hit.isNameMatch {
-                        Text("NAME")
-                            .font(.system(size: 9, weight: .semibold))
-                            .tracking(0.4)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule().fill(Color.secondary.opacity(0.12))
-                            )
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        matchMetadata
+                        Spacer(minLength: 8)
+                        typeAndDate
                     }
-
-                    if hit.isTimedMedia, let start = hit.start {
-                        Text(timeSourceLabel(start: start, source: hit.source))
-                            .font(.system(size: 9, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule().fill(Color.secondary.opacity(0.12))
-                            )
+                    VStack(alignment: .leading, spacing: 4) {
+                        matchMetadata
+                        typeAndDate
                     }
-
-                    if let location = hit.sourceLocation, !location.isEmpty {
-                        Text(location)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule().fill(Color.secondary.opacity(0.12))
-                            )
-                    }
-
-                    Spacer(minLength: 12)
-
-                    Text(KindAppearance.label(for: hit.kind))
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                    Text(hit.modified)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.tertiary)
                 }
 
                 Text(hit.path)
@@ -148,8 +124,36 @@ struct HitRow: View {
                 }
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+    }
+
+    private var matchMetadata: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            ResultBadge(
+                title: hit.isNameMatch ? "Filename match" : "Content match",
+                symbol: hit.isNameMatch ? "text.magnifyingglass" : "doc.text.magnifyingglass"
+            )
+
+            if hit.isTimedMedia, let start = hit.start {
+                ResultBadge(title: timeSourceLabel(start: start, source: hit.source), symbol: "clock")
+            }
+
+            if let location = hit.sourceLocation, !location.isEmpty {
+                ResultBadge(title: location, symbol: "number")
+            }
+        }
+    }
+
+    private var typeAndDate: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(KindAppearance.label(for: hit.kind))
+            Text(hit.modified)
+                .monospacedDigit()
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 
     private func timeSourceLabel(start: Double, source: String?) -> String {
@@ -170,6 +174,7 @@ struct FilterChip: View {
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: symbol)
+                .accessibilityHidden(true)
             Text(title)
             Button(action: clear) {
                 Image(systemName: "xmark.circle.fill")
@@ -177,6 +182,7 @@ struct FilterChip: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .help("Remove filter")
+            .accessibilityLabel("Remove filter")
         }
         .font(.caption)
         .padding(.horizontal, 9)

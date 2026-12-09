@@ -17,6 +17,14 @@ struct SidebarView: View {
                 Label("All Files", systemImage: "tray.full")
                     .tag("")
 
+                Button {
+                    model.chooseFolder()
+                } label: {
+                    Label("Index Folder…", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Index Folder…")
+
                 ForEach(model.folders) { folder in
                     Label(folder.displayName, systemImage: "folder")
                         .tag(folder.path)

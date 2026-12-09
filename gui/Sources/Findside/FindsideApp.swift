@@ -15,11 +15,6 @@ struct FindsideApp: App {
         }
         .defaultSize(width: 1_020, height: 700)
         .commands {
-            CommandGroup(after: .appInfo) {
-                Button("Settings…") { model.showingSettings = true }
-                    .keyboardShortcut(",", modifiers: .command)
-            }
-
             // Explicit Quit even during onboarding / disabled sheets.
             CommandGroup(replacing: .appTermination) {
                 Button("Quit Findside") { NSApplication.shared.terminate(nil) }
@@ -27,6 +22,8 @@ struct FindsideApp: App {
             }
 
             CommandGroup(replacing: .newItem) {}
+
+            SidebarCommands()
 
             CommandGroup(after: .newItem) {
                 Button("Index Folder…") {
@@ -62,8 +59,7 @@ struct FindsideApp: App {
                 Button("Quick Look") {
                     model.toggleQuickLook()
                 }
-                .keyboardShortcut(.space, modifiers: [])
-                .disabled(model.selectedHit == nil || model.player != nil)
+                .disabled(model.selectedHit == nil || model.activeSheet != nil)
 
                 Button("Show Selected in Finder") {
                     model.revealSelected()
@@ -72,6 +68,11 @@ struct FindsideApp: App {
                 .disabled(model.selectedHit == nil)
 
                 Divider()
+
+                Button("Reindex All Folders") {
+                    model.reindexAllFoldersInBackground()
+                }
+                .disabled(!model.canReindex || model.isReindexing || model.hasActiveIndexing)
 
                 Button("Clear Filters") {
                     model.kindFilter = .all
@@ -90,6 +91,10 @@ struct FindsideApp: App {
                     )
                 }
             }
+        }
+
+        Settings {
+            SettingsView(model: model)
         }
     }
 }

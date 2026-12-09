@@ -62,6 +62,9 @@ public struct SearchResponse: Decodable, Sendable {
 }
 
 public struct SearchHit: Decodable, Identifiable, Sendable {
+    /// Stable identity for one match, not merely one file. Timed media can
+    /// return several hits in the same path; colliding ids break selection.
+    public let id: String
     public let path: String
     public let name: String
     public let kind: String
@@ -75,7 +78,6 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
     public let nameHighlight: String
     public let score: Double
 
-    public var id: String { path }
     public var isNameMatch: Bool { matchSource == "name" }
     public var isMedia: Bool { kind == "audio" || kind == "video" }
     /// A timestamped hit in audio/video can open in-app playback.
@@ -93,6 +95,32 @@ public struct SearchHit: Decodable, Identifiable, Sendable {
         case snippet
         case nameHighlight = "name_highlight"
         case score
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        path = try container.decode(String.self, forKey: .path)
+        name = try container.decode(String.self, forKey: .name)
+        kind = try container.decode(String.self, forKey: .kind)
+        modified = try container.decode(String.self, forKey: .modified)
+        matchSource = try container.decode(String.self, forKey: .matchSource)
+        start = try container.decodeIfPresent(Double.self, forKey: .start)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
+        sourceLocation = try container.decodeIfPresent(String.self, forKey: .sourceLocation)
+        snippet = try container.decodeIfPresent(String.self, forKey: .snippet)
+        nameHighlight = try container.decode(String.self, forKey: .nameHighlight)
+        score = try container.decode(Double.self, forKey: .score)
+
+        let startKey = start.map { String($0) } ?? ""
+        id = [
+            path,
+            matchSource,
+            kind,
+            source ?? "",
+            sourceLocation ?? "",
+            startKey,
+            snippet ?? "",
+        ].joined(separator: "\u{1F}")
     }
 }
 

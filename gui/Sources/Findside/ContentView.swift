@@ -26,10 +26,5 @@ struct ContentView: View {
         .onDisappear {
             GlobalShortcutController.shared.stop()
         }
-        .onKeyPress(.space) {
-            guard model.player == nil, model.pendingFolderRemoval == nil else { return .ignored }
-            model.toggleQuickLook()
-            return .handled
-        }
     }
 }

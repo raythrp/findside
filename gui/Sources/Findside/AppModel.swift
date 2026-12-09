@@ -31,17 +31,7 @@ enum KindFilter: String, CaseIterable, Identifiable {
     }
 
     var symbol: String {
-        switch self {
-        case .all: "square.grid.2x2"
-        case .text: "doc.text"
-        case .pdf: "doc.richtext"
-        case .word: "doc.text.fill"
-        case .sheet: "tablecells"
-        case .slides: "rectangle.on.rectangle"
-        case .image: "photo"
-        case .audio: "waveform"
-        case .video: "film"
-        }
+        KindAppearance.symbol(for: rawValue)
     }
 
     /// Value understood by the engine's `type:` filter, or nil for no filter.
@@ -133,6 +123,23 @@ struct DocumentPageState: Identifiable {
     let pageNumber: Int
 }
 
+/// The single modal sheet presented by the main window.
+enum FindsideSheet: Identifiable {
+    case problems
+    case pdf(DocumentPageState)
+    case player(PlayerState)
+    case indexing
+
+    var id: String {
+        switch self {
+        case .problems: "problems"
+        case .pdf(let document): "pdf-\(document.id.uuidString)"
+        case .player(let player): "player-\(player.url.absoluteString)"
+        case .indexing: "indexing"
+        }
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var query = "" {
@@ -149,10 +156,8 @@ final class AppModel: ObservableObject {
     }
 
     @Published var selection: SearchHit.ID?
-    @Published var player: PlayerState?
-    @Published var pageSheet: DocumentPageState?
+    @Published var activeSheet: FindsideSheet?
     @Published var searchFocusRequest = 0
-    @Published var showingProblems = false
     /// The folder currently shown in the indexing progress UI. Other folders
     /// can keep indexing in the background.
     @Published private(set) var indexing: IndexingState?
@@ -177,7 +182,6 @@ final class AppModel: ObservableObject {
 
     /// First-open onboarding carousel. Once finished it can't be backed into.
     @Published var hasCompletedOnboarding: Bool
-    @Published var showingSettings = false
     @Published var autoIndexOnReopen: Bool
     /// App-level exclusion globs, in addition to each folder's `.findsideignore`.
     @Published private(set) var excludePatterns: [String]
@@ -198,7 +202,7 @@ final class AppModel: ObservableObject {
 
     private(set) var engine: Engine?
     private(set) var persistentEngine: PersistentEngine?
-    let engineError: String?
+    @Published private(set) var engineError: String?
 
     private var searchTask: Task<Void, Never>?
     /// Per-folder indexing; adding/removing other folders doesn't cancel these.
@@ -236,6 +240,33 @@ final class AppModel: ObservableObject {
             let dbPath = ProcessInfo.processInfo.environment["FINDSIDE_DB"]
             persistentEngine = try? PersistentEngine(cliURL: cliURL, dbPath: dbPath)
         }
+    }
+
+    /// Retry engine discovery + startup after installation or a launch error.
+    func retryEngine() async {
+        do {
+            engine = try Engine()
+        } catch {
+            engineError = error.localizedDescription
+            return
+        }
+
+        let cliURL = engine?.cliURL ?? Engine.locateCLI()
+        let dbPath = ProcessInfo.processInfo.environment["FINDSIDE_DB"]
+        await persistentEngine?.terminate()
+        persistentEngine = nil
+        if let cliURL {
+            do {
+                persistentEngine = try PersistentEngine(cliURL: cliURL, dbPath: dbPath)
+            } catch {
+                engineError = error.localizedDescription
+                return
+            }
+        }
+
+        engineError = nil
+        await refreshStatus()
+        scheduleSearch(delay: .zero)
     }
 
     /// Start the persistent daemon if it isn't running. Used after reset.
@@ -308,6 +339,12 @@ final class AppModel: ObservableObject {
         return hits.first { $0.id == selection }
     }
 
+    /// Kept as a read-only view into `activeSheet` for keyboard + commands.
+    var player: PlayerState? {
+        if case .player(let player) = activeSheet { return player }
+        return nil
+    }
+
     var hasSearchText: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -353,7 +390,7 @@ final class AppModel: ObservableObject {
     }
 
     private func handleDeepClick() {
-        guard player == nil, pendingFolderRemoval == nil, !showingProblems else { return }
+        guard activeSheet == nil, pendingFolderRemoval == nil else { return }
         guard selectedHit != nil else { return }
         toggleQuickLook()
     }
@@ -539,7 +576,7 @@ final class AppModel: ObservableObject {
     }
 
     func showProblems() {
-        showingProblems = true
+        activeSheet = .problems
         Task { await refreshStatus() }
     }
 
@@ -764,12 +801,12 @@ final class AppModel: ObservableObject {
             }
             try await resetEngine.resetApp()
             startPersistentEngine()
-            query = ""; kindFilter = .all; folderFilter = nil; selection = nil; player = nil
+            query = ""; kindFilter = .all; folderFilter = nil; selection = nil; activeSheet = nil
             hits = []; status = nil; foldersFilterClear(); onboardingSelectedFolders = []; onboardingStep = 0; onboardingEstimate = nil
             hasCompletedOnboarding = false
             UserDefaults.standard.removeObject(forKey: Self.onboardingCompletedKey)
             setAutoIndexOnReopen(true)
-            showingSettings = false
+            activeSheet = nil
             await refreshStatus(); scheduleSearch(delay: .zero)
         } catch {
             startPersistentEngine()
@@ -1073,17 +1110,29 @@ final class AppModel: ObservableObject {
 
     /// Finder-style Quick Look for selected file. Does not alter selection/open.
     func toggleQuickLook() {
-        guard player == nil else { return }
+        guard activeSheet == nil else { return }
         guard let hit = selectedHit else { return }
         let url = URL(fileURLWithPath: hit.path)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            alert = AlertState(
+                title: "File not found",
+                message: "\(hit.path) has moved or been deleted since it was indexed."
+            )
+            return
+        }
 
-        // Keep hit order; preview selected hit.
+        // Keep hit order; preview selected hit. One preview per file, even when
+        // a timed-media file contributed several matching timestamps.
+        var seen = Set<String>()
         let urls = hits.compactMap { hit -> URL? in
             let url = URL(fileURLWithPath: hit.path)
-            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+            guard FileManager.default.fileExists(atPath: url.path),
+                  seen.insert(url.standardizedFileURL.path).inserted
+            else { return nil }
+            return url
         }
-        let index = urls.firstIndex(of: url) ?? 0
+        let selectedPath = url.standardizedFileURL.path
+        let index = urls.firstIndex(where: { $0.standardizedFileURL.path == selectedPath }) ?? 0
         QuickLookPresenter.shared.toggle(urls: urls.isEmpty ? [url] : urls, index: index)
     }
 
@@ -1133,11 +1182,11 @@ final class AppModel: ObservableObject {
             )
             return
         }
-        pageSheet = DocumentPageState(
+        activeSheet = .pdf(DocumentPageState(
             url: url,
             title: hit.name,
             pageNumber: pageNumber
-        )
+        ))
     }
 
     func openPageSelected() {
@@ -1174,7 +1223,7 @@ final class AppModel: ObservableObject {
             )
             return
         }
-        player = PlayerState(url: url, title: hit.name, start: hit.start)
+        activeSheet = .player(PlayerState(url: url, title: hit.name, start: hit.start))
     }
 
     func playSelected() {

@@ -8,10 +8,12 @@ struct DetailView: View {
     var body: some View {
         content
             .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle(currentScopeName)
+            .navigationSubtitle(currentScopeSubtitle)
             .searchable(
                 text: $model.query,
                 placement: .toolbar,
-                prompt: "Search filenames and contents"
+                prompt: "Search in \(currentScopeName)"
             )
             .searchFocused($searchFieldFocused)
             .onChange(of: model.searchFocusRequest) { _, _ in
@@ -19,15 +21,17 @@ struct DetailView: View {
             }
             .toolbar { toolbarContent }
             .safeAreaInset(edge: .bottom, spacing: 0) { resultBar }
-            .sheet(isPresented: $model.showingSettings) { SettingsView(model: model) }
-            .sheet(isPresented: $model.showingProblems) {
-                ProblemsSheet(model: model)
-            }
-            .sheet(item: $model.pageSheet) { page in
-                PDFPageSheet(document: page)
-            }
-            .sheet(item: $model.player) { player in
-                PlayerView(title: player.title, url: player.url, start: player.start)
+            .sheet(item: $model.activeSheet) { sheet in
+                switch sheet {
+                case .problems:
+                    ProblemsSheet(model: model)
+                case .pdf(let page):
+                    PDFPageSheet(document: page)
+                case .player(let player):
+                    PlayerView(title: player.title, url: player.url, start: player.start)
+                case .indexing:
+                    IndexingSheet(model: model)
+                }
             }
             .alert(item: $model.alert) { alert in
                 Alert(
@@ -48,8 +52,12 @@ struct DetailView: View {
                 Label("Engine unavailable", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(error)
+            } actions: {
+                Button("Retry") {
+                    Task { await model.retryEngine() }
+                }
             }
-        } else if model.hasSearchText {
+        } else if model.hasSearchText || hasFilter {
             searchResults
         } else {
             welcome
@@ -60,12 +68,39 @@ struct DetailView: View {
         model.kindFilter != .all || model.folderFilter != nil
     }
 
+    private var currentScopeName: String {
+        if let folder = model.folderFilter {
+            return URL(fileURLWithPath: folder).lastPathComponent
+        }
+        return "All Files"
+    }
+
+    private var currentScopeSubtitle: String {
+        var parts: [String] = []
+        if let folder = model.folderFilter {
+            parts.append(folder)
+        }
+        if model.kindFilter != .all {
+            parts.append(model.kindFilter.title)
+        }
+        let count = model.hits.count
+        if model.hasSearchText {
+            parts.append("\(count.formatted()) \(count == 1 ? "result" : "results")")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     // MARK: - Search results
 
     private var searchResults: some View {
         VStack(spacing: 0) {
             if hasFilter {
-                filterBar
+                scopeBar
+                Divider()
+            }
+
+            if let note = model.liveTextNote {
+                partialResultsBanner(note)
                 Divider()
             }
 
@@ -74,13 +109,59 @@ struct DetailView: View {
                     Label("Search failed", systemImage: "exclamationmark.magnifyingglass")
                 } description: {
                     Text(error)
+                } actions: {
+                    Button("Retry") { model.scheduleSearch(delay: .zero) }
+                    if hasFilter {
+                        Button("Clear Filters") {
+                            model.kindFilter = .all
+                            model.folderFilter = nil
+                        }
+                    }
                 }
             } else if model.hits.isEmpty {
                 if model.isSearching {
                     ProgressView("Searching…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !model.hasSearchText {
+                    ContentUnavailableView {
+                        Label("No files in scope", systemImage: "folder")
+                    } description: {
+                        Text("Clear filters to search everything.")
+                    } actions: {
+                        Button("Clear Filters") {
+                            model.kindFilter = .all
+                            model.folderFilter = nil
+                        }
+                    }
+                } else if hasFilter {
+                    ContentUnavailableView {
+                        Label("No matching files", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("No matching files in \(currentScopeName). Remove a filter or clear filters.")
+                    } actions: {
+                        Button("Clear Filters") {
+                            model.kindFilter = .all
+                            model.folderFilter = nil
+                        }
+                        Button("Search in All Files") {
+                            model.kindFilter = .all
+                            model.folderFilter = nil
+                        }
+                    }
                 } else {
-                    ContentUnavailableView.search(text: model.query)
+                    ContentUnavailableView {
+                        Label("No matching files", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("Nothing in indexed content matches \(model.query). Check spelling or reindex if files changed.")
+                    } actions: {
+                        Button("Retry") { model.scheduleSearch(delay: .zero) }
+                        Button("Search Syntax") {
+                            model.alert = AlertState(
+                                title: "Search syntax",
+                                message: "Use name:, type:pdf, type:office, type:media, after:2025-01-01, before:2025-12-31, folder:Projects, \"exact phrase\", prefix*, and -exclusion."
+                            )
+                        }
+                    }
                 }
             } else {
                 List(selection: $model.selection) {
@@ -100,6 +181,11 @@ struct DetailView: View {
                                 }
                                 Button("Open in Default App") { model.open(hit) }
                                 Button("Show in Finder") { model.reveal(hit) }
+                                Divider()
+                                Button("Copy Path") { copyToPasteboard(hit.path) }
+                                if let location = hit.sourceLocation, !location.isEmpty {
+                                    Button("Copy Source Location") { copyToPasteboard(location) }
+                                }
                             }
                             .simultaneousGesture(
                                 TapGesture(count: 1).onEnded {
@@ -114,6 +200,11 @@ struct DetailView: View {
                     }
                 }
                 .listStyle(.inset)
+                .onKeyPress(.space) {
+                    guard model.activeSheet == nil, model.pendingFolderRemoval == nil else { return .ignored }
+                    model.toggleQuickLook()
+                    return .handled
+                }
                 .overlay(alignment: .top) {
                     if model.isSearching {
                         ProgressView()
@@ -125,12 +216,40 @@ struct DetailView: View {
         }
     }
 
+    private func copyToPasteboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    private func partialResultsBanner(_ note: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Partial results")
+                    .font(.callout.weight(.semibold))
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+            Spacer(minLength: 8)
+            Button("Retry") { model.scheduleSearch(delay: .zero) }
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.08))
+        .accessibilityElement(children: .contain)
+    }
+
     private func playTitle(for hit: SearchHit) -> String {
         guard let start = hit.start else { return "Play" }
         return "Play from \(TimeFormat.label(start))"
     }
 
-    private var filterBar: some View {
+    private var scopeBar: some View {
         HStack(spacing: 8) {
             if model.kindFilter != .all {
                 FilterChip(
@@ -173,7 +292,7 @@ struct DetailView: View {
                         + "Nothing leaves this Mac."
                 )
             } actions: {
-                Button("Choose Folder…") {
+                Button("Index Folder…") {
                     model.chooseFolder()
                 }
                 .buttonStyle(.borderedProminent)
@@ -210,7 +329,7 @@ struct DetailView: View {
             Button {
                 model.chooseFolder()
             } label: {
-                Label("Index Folder", systemImage: "folder.badge.plus")
+                Label("Index Folder…", systemImage: "folder.badge.plus")
             }
             .help("Add a folder to the index (⇧⌘O)")
         }
@@ -301,6 +420,8 @@ struct DetailView: View {
             }
 
             if let indexing = model.indexing {
+                Button("Details") { model.activeSheet = .indexing }
+                    .controlSize(.small)
                 ProgressView(value: indexing.phase.isRunning ? indexing.fraction : 1)
                     .progressViewStyle(.linear)
                     .frame(width: 90)
@@ -351,7 +472,7 @@ struct DetailView: View {
                 }
 
                 if let note = model.liveTextNote {
-                    Label("Partial text search", systemImage: "exclamationmark.triangle")
+                    Label("Partial results", systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .help(note)

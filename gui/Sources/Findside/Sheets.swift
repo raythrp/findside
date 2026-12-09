@@ -232,10 +232,12 @@ struct ProblemsSheet: View {
                                 .font(.callout)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .textSelection(.enabled)
                             Text(problem.reason ?? "No reason recorded.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(3)
+                                .textSelection(.enabled)
                         }
 
                         Spacer(minLength: 8)

@@ -219,7 +219,7 @@ default, so new and edited files match immediately without reindexing. The walk 
 exclusions as indexing, uses a process-local cache, and stops after 64 MB or one second, whichever
 comes first. A truncated walk is never silent: the CLI prints a note, `--json` adds
 `live_text_partial`/`live_text_note`/`live_text_scanned_bytes`/`live_text_candidates`, and the app
-shows a **Partial text search** warning.
+shows a **Partial results** warning.
 
 Indexing also writes each text file's tokens to a contentless `live_fts` table (filename, size,
 mtime, and postings only; never the text). `--text-index auto` (the default) walks small corpora
