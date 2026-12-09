@@ -3,7 +3,7 @@ import FindsideCore
 
 /// The bundle runs the GUI as its main executable, so `open -a Findside
 /// --args probe …` arrives here. Recognised CLI commands are handed to the
-/// sibling `findside` binary and its exit status is propagated.
+/// sibling `findside-engine` binary and its exit status is propagated.
 enum Launch {
     static func forwardIfNeeded() {
         let arguments = Array(CommandLine.arguments.dropFirst())

@@ -30,7 +30,7 @@ private final class LinePump {
     }
 }
 
-/// Persistent `findside serve` client. NDJSON JSON-RPC over stdio. No FFI.
+/// Persistent `findside-engine serve` client. NDJSON JSON-RPC over stdio. No FFI.
 ///
 /// One process serves search, status, and every folder's indexing run.
 /// Requests are correlated by numeric id; indexing progress arrives as

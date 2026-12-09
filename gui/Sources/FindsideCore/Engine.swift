@@ -36,9 +36,16 @@ public struct Engine: Sendable {
         }
 
         let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/findside")
+            .appendingPathComponent("Contents/MacOS/findside-engine")
         if FileManager.default.isExecutableFile(atPath: bundled.path) {
             return bundled
+        }
+
+        // Bundles built before the rename (and `swift run` development).
+        let bundledCLI = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/findside")
+        if FileManager.default.isExecutableFile(atPath: bundledCLI.path) {
+            return bundledCLI
         }
 
         // `swift run` from the repository root is useful during development.

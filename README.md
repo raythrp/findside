@@ -77,7 +77,7 @@ in the background with progress and cancellation, and **Help → Problems (N)** 
 sheet, which mirrors `status --problems`.
 
 The app is the bundle's main executable and starts one persistent
-`Contents/MacOS/findside serve` child for search, status, and indexing. There is no FFI and no
+`Contents/MacOS/findside-engine serve` child for search, status, and indexing. There is no FFI and no
 second extraction path. Launch arguments that name a CLI command are forwarded, so
 `open -a dist/Findside.app --args probe …` still exercises the CLI and its TCC attribution. Set
 `FINDSIDE_DB` to point the app at a throwaway index.

@@ -34,12 +34,16 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swift build --package-path "$ROOT/gui" -c "$PROFILE"
 cp "$ROOT/gui/.build/$PROFILE/FindsideApp" "$APP/Contents/MacOS/FindsideApp"
 cp "$BIN" "$APP/Contents/MacOS/findside"
+# The app runs this copy as `findside-engine serve`, so its process name does
+# not read as a second Findside. The `findside` CLI stays for terminal use.
+cp "$BIN" "$APP/Contents/MacOS/findside-engine"
 cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 
 # Ad-hoc by default. A stable CODESIGN_IDENTITY keeps TCC grants across rebuilds.
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/findside"
+codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/findside-engine"
 codesign --force --sign "$IDENTITY" "$APP"
 codesign --verify --strict "$APP"
 
