@@ -571,3 +571,88 @@ because reproducing them is slow and permission-bound.
 **Cost.** Search now touches the filesystem, so first-query latency depends on folder size and
 disk state; the cache and budget bound it. A live text hit has no stored `source_location`.
 Very large folders can exceed the walk budget, which is reported instead of hidden.
+
+## ADR-27: Stored segment text is compressed; FTS is contentless
+
+**Decision.** Extracted text is still stored, but not as plain rows. Each file writes one deflate
+blob to `segment_blobs`, and `segments` keeps only metadata plus a `(text_start, text_len)` range
+into that file's blob. Compression uses `flate2` with the pure-Rust `rust_backend`
+(`miniz_oxide`), level 6; when compression does not shrink a payload the raw bytes are stored
+instead and flagged by the blob header.
+
+The full-text table becomes FTS5 `content=''` with `contentless_delete=1`. Postings are deleted
+explicitly before their segments, files, or folders are removed. Because a contentless table cannot
+answer `snippet()`, `highlight()`, or `'rebuild'`, snippets and filename highlighting are produced
+in Rust by the same matcher used for live text. Stored content still uses SQL `bm25` for ranking;
+name matches rank first, then score. Schema v6 migrates v5 in place, converting existing rows and
+vacuuming once.
+
+**Why.** Measured on a real index, 27.35 MB of raw extracted text compressed to 5.33 MB (19.5%),
+with spreadsheets at 7.9×, word processing at 3.1×, PDF at 3.7×, and OCR/image at 1.7×. Decoding
+200 blobs takes about 8 ms. The old layout also duplicated text into the FTS table, so both copies
+grew together. One blob per file keeps writes atomic and bounds decompression to a single file's
+text when building a snippet.
+
+**Cost.** A snippet requires reading and inflating that file's blob, so the query path now decodes
+instead of reading plain columns. The matcher is shared code, which keeps live and stored
+highlighting consistent but means FTS cannot generate snippets for us. Contentless tables require
+disciplined deletion: a missed posting would resurface a deleted row, which the schema and tests
+guard against.
+
+## ADR-28: Folder freshness comes from FSEvents, not polling
+
+**Decision.** The daemon keeps one FSEvents stream per indexed folder. It uses only the minimal
+`fsevent-sys` C binding and the CoreFoundation declarations that crate re-exports; there is no
+separate `core-foundation` dependency. Streams request file-level events, `WatchRoot`, and
+`NoDefer`, with 500 ms latency.
+
+Events are coalesced by a 500 ms debounce worker, then reconciled as a batch of changed paths.
+Deletions are detected by `stat` failing with `NotFound`. A full scoped rescan is forced when
+FSEvents reports `MustScanSubDirs`, user- or kernel-dropped events, wrapped event IDs, or a root
+change, and whenever a directory event arrives (a removed directory does not enumerate its
+children). Any `.findsideignore` change also triggers a full reconciliation. Each folder persists
+its last event ID; at startup the stream resumes from it, replaying changes made while the daemon
+was stopped. The effective `--exclude` globs are persisted on the folder so the watcher can rebuild
+`Options` without the original request. Removing a folder stops its stream.
+
+**Why.** Polling a large tree costs stat calls proportional to file count on every interval and
+still misses short-lived files. FSEvents is the native mechanism, delivers after-the-fact changes,
+and its persisted event ID makes restart replay exact. Reusing the existing index walk and
+per-file extraction means the watcher adds freshness without a second extraction pipeline.
+
+**Cost.** FSEvents can drop or wrap events under heavy load, so the fallback rescan must exist and
+be tested. Watcher state is per folder, and a stream that fails to start degrades to the prior
+manual-reindex behavior with a warning rather than blocking the daemon. Tests set
+`FINDSIDE_NO_WATCH=1` where a real stream would make request/event ordering flaky; the dedicated
+macOS integration test runs the real stream in CI.
+
+## ADR-29: A persistent, contentless token index for large text corpora
+
+**Decision.** Plain text keeps its ADR-26 behavior: contents are not copied into `segments`. In
+addition, indexing records each text file in `live_files` and writes its tokens to a contentless
+`live_fts` table. No text is stored in either table, only filename, size, mtime, and postings.
+
+Search has three text modes:
+
+- `walk` — always read plain text from disk, as in ADR-26;
+- `index` — always use the persistent token index;
+- `auto` (default) — walk until the corpus reaches **20,000 text files or 128 MB** of live text,
+  then use the index.
+
+The CLI exposes `--text-index auto|walk|index`; the RPC accepts `textMode`; the GUI inherits the
+default. Indexed results rank by `bm25`, then name matches first, and read only the top hits from
+disk to build snippets, bounded by the existing byte budget. Removed files delete their postings;
+the clean-walk prune removes live rows that were not rediscovered. Upgrading from an earlier schema
+backfills the index during the next pass without re-extracting media: a text file whose metadata
+matches but whose live row is missing or stale is re-read and tokenized.
+
+**Why.** The live walk is honest but bounded: on a very large or cold corpus the one-second budget
+returns partial results. A contentless index makes those terms findable in milliseconds while
+still avoiding the staleness and disk cost of storing text. The `auto` threshold keeps small
+corpora on the simpler, always-fresh path, so the index only exists where it pays for itself.
+
+**Cost.** The token index is roughly the size of the text it indexes and must be kept in sync by
+every path that adds, edits, removes, or excludes a text file. It is rebuilt on demand rather than
+trusted blindly: snippets and highlights are recomputed from the file, so a stale posting can
+surface a file but cannot fabricate matching text. The walk mode remains the fallback and the
+definition of correctness.

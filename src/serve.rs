@@ -350,7 +350,9 @@ fn refresh_folder(db_path: &Path, gate: &Arc<Mutex<()>>, entry: PendingRefresh) 
         video_frames: true,
         video_frame_interval: index::DEFAULT_FRAME_INTERVAL,
         max_video_frames: index::DEFAULT_MAX_VIDEO_FRAMES,
-        skip_problems: false,
+        // Watcher passes are background work: never retry a row already listed
+        // as a problem. A user-triggered retry is the only opt-in.
+        skip_problems: true,
         exclude_patterns: excludes,
         only_problems: index::ProblemFilter::None,
     };

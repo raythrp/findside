@@ -687,8 +687,19 @@ impl Db {
     pub fn delete_file(&self, file_id: i64) -> Result<()> {
         let _guard = self.write_guard();
         let tx = self.conn.unchecked_transaction()?;
+        // Text files also have a contentless postings row keyed by path.
+        let live = tx
+            .query_row(
+                "SELECT folder_id, path FROM files WHERE id = ?1",
+                [file_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
         delete_file_text(&tx, file_id)?;
         tx.execute("DELETE FROM files WHERE id = ?1", [file_id])?;
+        if let Some((folder_id, path)) = live {
+            delete_live_path_sql(&tx, folder_id, &path)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1543,11 +1554,20 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let folder = db.upsert_folder("/tmp/example").unwrap();
         let file = index(&db, folder, "a.txt", "the zebracorn lives here");
+        db.record_live_file(folder, "a.txt", "a.txt", 10, 1, "live zebracorn")
+            .unwrap();
 
         assert_eq!(db.count_matches("zebracorn").unwrap(), 1);
+        assert_eq!(count_live_matches(&db, "zebracorn"), 1);
 
         db.delete_file(file).unwrap();
         assert_eq!(db.count_matches("zebracorn").unwrap(), 0);
+        assert_eq!(
+            count_live_matches(&db, "zebracorn"),
+            0,
+            "deleting a file removes its plain-text postings too"
+        );
+        assert!(db.live_files(folder).unwrap().is_empty());
     }
 
     #[test]

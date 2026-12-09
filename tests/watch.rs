@@ -107,6 +107,25 @@ impl Daemon {
         status["result"]["files"]["total"].as_i64().unwrap_or(-1)
     }
 
+    fn search_count(&mut self, query: &str) -> i64 {
+        let result = self.call("search", json!({"query": query, "limit": 20}));
+        result["result"]["count"].as_i64().unwrap_or(-1)
+    }
+
+    fn wait_for_search(&mut self, query: &str, expected: i64) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.search_count(query) == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} hits for {query:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     fn wait_for_total(&mut self, expected: i64) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -200,6 +219,34 @@ fn replays_changes_that_happened_while_the_daemon_was_stopped() {
 
     let mut daemon = Daemon::start(&db);
     daemon.wait_for_total(3);
+
+    let _ = fs::remove_file(&db);
+}
+
+#[test]
+fn edited_and_renamed_text_is_reconciled_in_place() {
+    let dir = TempDir::new("edit-rename");
+    let db = unique_path("edit-rename-db");
+    fs::write(dir.0.join("notes.txt"), "original wording").unwrap();
+
+    let mut daemon = Daemon::start(&db);
+    let added = daemon.call(
+        "addFolder",
+        json!({"folder": dir.0.to_str().unwrap(), "excludePatterns": []}),
+    );
+    assert!(added["result"]["started"].as_bool().unwrap_or(false));
+    daemon.wait_for_search("original", 1);
+
+    fs::write(dir.0.join("notes.txt"), "replacement wording").unwrap();
+    daemon.wait_for_search("replacement", 1);
+    daemon.wait_for_search("original", 0);
+
+    fs::rename(dir.0.join("notes.txt"), dir.0.join("renamed.txt")).unwrap();
+    daemon.wait_for_search("renamed", 1);
+    daemon.wait_for_search("notes", 0);
+
+    let status = daemon.call("status", json!({}));
+    assert_eq!(status["result"]["files"]["total"], 1);
 
     let _ = fs::remove_file(&db);
 }
