@@ -659,6 +659,7 @@ fn do_status(db_path: &Path, gate: &Arc<Mutex<()>>, params: &Value) -> Result<Va
         "folder_exclusions": folder_exclusions,
         "folders": folders.iter().map(|f| json!({
             "path": f.path, "files": f.files, "last_indexed_at": f.last_indexed_at,
+            "last_event_id": f.last_event_id,
         })).collect::<Vec<_>>(),
         "files": {"total": stats.files, "indexed": stats.indexed, "skipped": stats.skipped, "errors": stats.errors},
         "segments": stats.segments,

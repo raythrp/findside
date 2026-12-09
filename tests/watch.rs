@@ -112,6 +112,26 @@ impl Daemon {
         result["result"]["count"].as_i64().unwrap_or(-1)
     }
 
+    fn wait_for_event_id(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = self.call("status", json!({}));
+            let saved = status["result"]["folders"]
+                .as_array()
+                .and_then(|folders| folders.first())
+                .and_then(|folder| folder["last_event_id"].as_i64())
+                .unwrap_or(0);
+            if saved > 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the watcher event id to persist"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn wait_for_search(&mut self, query: &str, expected: i64) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -164,11 +184,11 @@ fn indexes_created_and_deleted_files_without_a_manual_reindex() {
     assert!(added["result"]["started"].as_bool().unwrap_or(false));
     daemon.wait_for_total(1);
 
-    let pdf = dir.0.join("nested/report.pdf");
-    fs::copy("fixtures/generated/sample.pdf", &pdf).unwrap();
+    let created = dir.0.join("nested/report.md");
+    fs::write(&created, "created while the daemon was running").unwrap();
     daemon.wait_for_total(2);
 
-    fs::remove_file(&pdf).unwrap();
+    fs::remove_file(&created).unwrap();
     daemon.wait_for_total(1);
 
     let _ = fs::remove_file(&db);
@@ -209,16 +229,17 @@ fn replays_changes_that_happened_while_the_daemon_was_stopped() {
         );
         daemon.wait_for_total(1);
 
-        fs::copy("fixtures/generated/sample.pdf", dir.0.join("first.pdf")).unwrap();
+        fs::write(dir.0.join("first.md"), "prestartword").unwrap();
         daemon.wait_for_total(2);
-        // Let the refresh worker persist the event id before the process dies.
-        std::thread::sleep(Duration::from_millis(800));
+        // The stream resumes from this id after the process dies.
+        daemon.wait_for_event_id();
     }
 
-    fs::copy("fixtures/generated/sample.pdf", dir.0.join("second.pdf")).unwrap();
+    fs::write(dir.0.join("second.md"), "poststopword").unwrap();
 
     let mut daemon = Daemon::start(&db);
     daemon.wait_for_total(3);
+    daemon.wait_for_search("poststopword", 1);
 
     let _ = fs::remove_file(&db);
 }
