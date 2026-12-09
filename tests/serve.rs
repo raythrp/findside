@@ -55,6 +55,7 @@ impl Daemon {
             .arg("--db")
             .arg(db)
             .arg("serve")
+            .env("FINDSIDE_NO_WATCH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

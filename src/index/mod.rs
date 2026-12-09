@@ -4,6 +4,7 @@ pub(crate) mod blob;
 pub mod db;
 mod ignore;
 pub(crate) mod scan;
+pub mod watch;
 
 pub use ignore::{DEFAULT_PATTERNS, Excludes};
 
@@ -242,6 +243,7 @@ pub fn run_with_cancel(
         .to_string();
 
     let folder_id = db.upsert_folder(&folder_path)?;
+    db.set_folder_excludes(folder_id, &options.exclude_patterns)?;
     let loaded = Excludes::load(&folder, &options.exclude_patterns);
     let mut scan = scan::collect(&folder, &loaded.excludes);
     if let Some((path, message)) = loaded.error {
@@ -313,8 +315,7 @@ pub fn run_with_cancel(
 
     // Check Speech once per run instead of once per media file. A denied
     // permission or missing locale then skips media with one clear reason.
-    let mut media_checked = false;
-    let mut media_reason: Option<String> = None;
+    let mut media = MediaState::default();
 
     for (index, file) in candidates.iter().enumerate() {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -331,154 +332,19 @@ pub fn run_with_cancel(
             kind: file.kind,
         });
 
-        let state = db.file_state(folder_id, &relative)?;
-
-        // When requested, leave files that are already listed as problems
-        // (skipped/error) untouched instead of re-processing them. An explicit
-        // retry is the one path that opts back in.
-        if file.kind != Kind::Text
-            && !retrying
-            && options.skip_problems
-            && state
-                .as_ref()
-                .is_some_and(|state| state.status != Status::Indexed)
-        {
-            summary.skipped += 1;
-            continue;
-        }
-
-        if !options.force
-            && let Some(state) = &state
-            && state.status == Status::Indexed
-            && state.size == file.size
-            && state.mtime_ns == file.mtime_ns
-            && state.extractor_version == db::extractor_version(file.kind)
-        {
-            summary.unchanged += 1;
-            continue;
-        }
-
-        // Plain text is read live at search time. Indexing only records the
-        // metadata needed for folder counts and freshness checks.
-        if file.kind == Kind::Text {
-            if file.size == 0 {
-                db.record_status(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    Status::Skipped,
-                    Some("no extractable text"),
-                )?;
-                summary.skipped += 1;
-            } else {
-                db.record_indexed(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    &[],
-                )?;
-                summary.indexed += 1;
-            }
-            continue;
-        }
-
-        if matches!(file.kind, Kind::Audio) {
-            if !media_checked {
-                media_checked = true;
-                if let Err(err) = macos::audio::check_available(options.allow_network) {
-                    media_reason = Some(format!("{err:#}"));
-                }
-            }
-            if let Some(reason) = &media_reason {
-                db.record_status(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    Status::Skipped,
-                    Some(reason),
-                )?;
-                summary.skipped += 1;
-                continue;
-            }
-        }
-
-        let cancelled_before_extraction =
-            cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        let extraction_result = {
-            let mut subprogress = |done: usize, total: usize| {
-                progress(Progress::Detail {
-                    done,
-                    total,
-                    path: relative.clone(),
-                    unit: "embedded image",
-                });
-            };
-            pipeline::extract_with_progress(
-                &file.absolute,
-                file.kind,
-                &extract_options,
-                Some(&mut subprogress),
-            )
-        };
-        // Slower extraction (especially DOCX) can occupy native OCR and image
-        // rendering for a while. Discard output if cancellation arrived during
-        // extraction.
-        if !cancelled_before_extraction
-            && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            summary.cancelled = true;
+        if !process_candidate(
+            db,
+            folder_id,
+            file,
+            options,
+            &extract_options,
+            &mut media,
+            progress,
+            cancel,
+            retrying,
+            &mut summary,
+        )? {
             break;
-        }
-
-        match extraction_result {
-            Ok(extraction) if !extraction.is_empty() => {
-                summary.segments += extraction.segments.len();
-                summary.chars += extraction.char_count();
-                db.record_indexed(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    &extraction.segments,
-                )?;
-                summary.indexed += 1;
-            }
-            Ok(_) => {
-                db.record_status(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    Status::Skipped,
-                    Some("no extractable text"),
-                )?;
-                summary.skipped += 1;
-            }
-            Err(err) => {
-                let message = format!("{err:#}");
-                progress(Progress::Error {
-                    path: relative.clone(),
-                    message: message.clone(),
-                });
-                db.record_status(
-                    folder_id,
-                    &relative,
-                    file.kind,
-                    file.size,
-                    file.mtime_ns,
-                    Status::Error,
-                    Some(&message),
-                )?;
-                summary.errors += 1;
-            }
         }
     }
 
@@ -501,6 +367,328 @@ pub fn run_with_cancel(
     }
     summary.duration = started.elapsed();
     Ok(summary)
+}
+
+/// Incrementally reconcile a set of changed or deleted paths. Directory
+/// events are handled by the caller with a full pass, because a removed
+/// directory does not report each contained file.
+pub fn run_paths(
+    db: &Db,
+    options: &Options,
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(Progress),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Summary> {
+    let started = Instant::now();
+    let extract_options = pipeline::Options {
+        allow_network: options.allow_network,
+        video_frames: options.video_frames,
+        video_frame_interval: options.video_frame_interval,
+        max_video_frames: options.max_video_frames,
+    };
+
+    let folder = std::fs::canonicalize(&options.folder).map_err(|err| {
+        anyhow::anyhow!(
+            "cannot open folder {}: {}",
+            options.folder.display(),
+            scan::describe_io_error(&err)
+        )
+    })?;
+    let folder_path = folder
+        .to_str()
+        .context("folder path is not valid UTF-8")?
+        .to_string();
+    let folder_id = db.upsert_folder(&folder_path)?;
+    db.set_folder_excludes(folder_id, &options.exclude_patterns)?;
+    let loaded = Excludes::load(&folder, &options.exclude_patterns);
+
+    let mut candidates = Vec::new();
+    let mut removed = Vec::new();
+    let mut seen_relative = HashSet::new();
+    for path in paths {
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            folder.join(path)
+        };
+        let Ok(relative) = absolute.strip_prefix(&folder) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty() || !seen_relative.insert(relative.to_path_buf()) {
+            continue;
+        }
+        if relative.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_none_or(|name| name.starts_with('.'))
+        }) {
+            continue;
+        }
+        if relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("~$"))
+        {
+            continue;
+        }
+        if loaded.excludes.is_excluded(relative, false) {
+            continue;
+        }
+
+        match std::fs::metadata(&absolute) {
+            Ok(metadata) if metadata.is_dir() => continue,
+            Ok(metadata) => {
+                let Some(kind) = crate::extract::classify(&absolute) else {
+                    continue;
+                };
+                let mtime_ns = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+                    .unwrap_or(0);
+                candidates.push(scan::Candidate {
+                    absolute: absolute.clone(),
+                    relative: relative.to_path_buf(),
+                    kind,
+                    size: metadata.len().min(i64::MAX as u64) as i64,
+                    mtime_ns,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                removed.push(relative.to_path_buf());
+            }
+            Err(_) => continue,
+        }
+    }
+
+    candidates.sort_by(|a, b| a.relative.cmp(&b.relative));
+    if !removed.is_empty() {
+        let existing = db.folder_files(folder_id)?;
+        for relative in &removed {
+            let path = relative.to_string_lossy();
+            if let Some((_, id)) = existing.iter().find(|(known, _)| known == path.as_ref()) {
+                db.delete_file(*id)?;
+            }
+        }
+    }
+
+    progress(Progress::Discovered {
+        total: candidates.len(),
+    });
+    let mut summary = Summary {
+        discovered: candidates.len(),
+        removed: removed.len(),
+        ..Summary::default()
+    };
+    let mut media = MediaState::default();
+    for (index, file) in candidates.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            summary.cancelled = true;
+            break;
+        }
+        progress(Progress::File {
+            done: index + 1,
+            total: candidates.len(),
+            path: file.relative.to_string_lossy().into_owned(),
+            kind: file.kind,
+        });
+        if !process_candidate(
+            db,
+            folder_id,
+            file,
+            options,
+            &extract_options,
+            &mut media,
+            progress,
+            cancel,
+            false,
+            &mut summary,
+        )? {
+            break;
+        }
+    }
+
+    if !summary.cancelled {
+        db.mark_folder_indexed(folder_id, now())?;
+    }
+    summary.duration = started.elapsed();
+    Ok(summary)
+}
+
+#[derive(Default)]
+struct MediaState {
+    checked: bool,
+    reason: Option<String>,
+}
+
+/// Index or re-record one candidate file. Returns `false` when cancellation
+/// arrived during extraction; callers then stop the pass without pruning.
+#[allow(clippy::too_many_arguments)]
+fn process_candidate(
+    db: &Db,
+    folder_id: i64,
+    file: &scan::Candidate,
+    options: &Options,
+    extract_options: &pipeline::Options,
+    media: &mut MediaState,
+    progress: &mut dyn FnMut(Progress),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    retrying: bool,
+    summary: &mut Summary,
+) -> Result<bool> {
+    let relative = file.relative.to_string_lossy().into_owned();
+    let state = db.file_state(folder_id, &relative)?;
+
+    // When requested, leave files that are already listed as problems
+    // (skipped/error) untouched instead of re-processing them. An explicit
+    // retry is the one path that opts back in.
+    if file.kind != Kind::Text
+        && !retrying
+        && options.skip_problems
+        && state
+            .as_ref()
+            .is_some_and(|state| state.status != Status::Indexed)
+    {
+        summary.skipped += 1;
+        return Ok(true);
+    }
+
+    if !options.force
+        && let Some(state) = &state
+        && state.status == Status::Indexed
+        && state.size == file.size
+        && state.mtime_ns == file.mtime_ns
+        && state.extractor_version == db::extractor_version(file.kind)
+    {
+        summary.unchanged += 1;
+        return Ok(true);
+    }
+
+    // Plain text is read live at search time. Indexing only records the
+    // metadata needed for folder counts and freshness checks.
+    if file.kind == Kind::Text {
+        if file.size == 0 {
+            db.record_status(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                Status::Skipped,
+                Some("no extractable text"),
+            )?;
+            summary.skipped += 1;
+        } else {
+            db.record_indexed(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                &[],
+            )?;
+            summary.indexed += 1;
+        }
+        return Ok(true);
+    }
+
+    if matches!(file.kind, Kind::Audio) {
+        if !media.checked {
+            media.checked = true;
+            if let Err(err) = macos::audio::check_available(options.allow_network) {
+                media.reason = Some(format!("{err:#}"));
+            }
+        }
+        if let Some(reason) = &media.reason {
+            db.record_status(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                Status::Skipped,
+                Some(reason),
+            )?;
+            summary.skipped += 1;
+            return Ok(true);
+        }
+    }
+
+    let cancelled_before_extraction =
+        cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    let extraction_result = {
+        let mut subprogress = |done: usize, total: usize| {
+            progress(Progress::Detail {
+                done,
+                total,
+                path: relative.clone(),
+                unit: "embedded image",
+            });
+        };
+        pipeline::extract_with_progress(
+            &file.absolute,
+            file.kind,
+            extract_options,
+            Some(&mut subprogress),
+        )
+    };
+    // Slower extraction (especially DOCX) can occupy native OCR and image
+    // rendering for a while. Discard output if cancellation arrived during
+    // extraction.
+    if !cancelled_before_extraction
+        && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        summary.cancelled = true;
+        return Ok(false);
+    }
+
+    match extraction_result {
+        Ok(extraction) if !extraction.is_empty() => {
+            summary.segments += extraction.segments.len();
+            summary.chars += extraction.char_count();
+            db.record_indexed(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                &extraction.segments,
+            )?;
+            summary.indexed += 1;
+        }
+        Ok(_) => {
+            db.record_status(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                Status::Skipped,
+                Some("no extractable text"),
+            )?;
+            summary.skipped += 1;
+        }
+        Err(err) => {
+            let message = format!("{err:#}");
+            progress(Progress::Error {
+                path: relative.clone(),
+                message: message.clone(),
+            });
+            db.record_status(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                Status::Error,
+                Some(&message),
+            )?;
+            summary.errors += 1;
+        }
+    }
+    Ok(true)
 }
 
 fn now() -> i64 {

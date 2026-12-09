@@ -43,7 +43,7 @@ fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     db_path.with_file_name(format!("{name}-{suffix}"))
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Bump a version when its extractor starts producing different segments.
 /// Existing rows default to 0, so only extractors that actually changed need
@@ -76,7 +76,9 @@ CREATE TABLE IF NOT EXISTS folders (
     id              INTEGER PRIMARY KEY,
     path            TEXT NOT NULL UNIQUE,
     added_at        INTEGER NOT NULL,
-    last_indexed_at INTEGER
+    last_indexed_at INTEGER,
+    exclude_patterns TEXT NOT NULL DEFAULT '',
+    last_event_id   INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS files (
@@ -204,9 +206,12 @@ pub struct Stats {
 }
 
 pub struct FolderInfo {
+    pub id: i64,
     pub path: String,
     pub files: i64,
     pub last_indexed_at: Option<i64>,
+    pub exclude_patterns: Vec<String>,
+    pub last_event_id: Option<i64>,
 }
 
 /// Result of permanently removing a folder from the local index.
@@ -297,23 +302,31 @@ impl Db {
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
             }
             2 => {
                 migrate_v2_to_v3(&conn)?;
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
             }
             3 => {
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
             }
             4 => {
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
             }
-            5 => migrate_v5_to_v6(&conn)?,
+            5 => {
+                migrate_v5_to_v6(&conn)?;
+                migrate_v6_to_v7(&conn)?;
+            }
+            6 => migrate_v6_to_v7(&conn)?,
             _ => {}
         }
         // Repair indexes built by an early v6 that left the old `text` column
@@ -349,6 +362,26 @@ impl Db {
         self.conn.execute(
             "UPDATE folders SET last_indexed_at = ?1 WHERE id = ?2",
             params![at, folder_id],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the app-level exclusion globs used for this folder so the
+    /// filesystem watcher can refresh without the original request.
+    pub fn set_folder_excludes(&self, folder_id: i64, patterns: &[String]) -> Result<()> {
+        let _guard = self.write_guard();
+        self.conn.execute(
+            "UPDATE folders SET exclude_patterns = ?1 WHERE id = ?2",
+            params![patterns.join("\n"), folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_last_event_id(&self, folder_id: i64, event_id: i64) -> Result<()> {
+        let _guard = self.write_guard();
+        self.conn.execute(
+            "UPDATE folders SET last_event_id = ?1 WHERE id = ?2",
+            params![event_id, folder_id],
         )?;
         Ok(())
     }
@@ -638,17 +671,23 @@ impl Db {
 
     pub fn folders(&self) -> Result<Vec<FolderInfo>> {
         let mut statement = self.conn.prepare(
-            "SELECT f.path,
+            "SELECT f.id,
+                    f.path,
                     (SELECT count(*) FROM files WHERE folder_id = f.id),
-                    f.last_indexed_at
+                    f.last_indexed_at,
+                    f.exclude_patterns,
+                    f.last_event_id
              FROM folders f
              ORDER BY f.path",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(FolderInfo {
-                path: row.get(0)?,
-                files: row.get(1)?,
-                last_indexed_at: row.get(2)?,
+                id: row.get(0)?,
+                path: row.get(1)?,
+                files: row.get(2)?,
+                last_indexed_at: row.get(3)?,
+                exclude_patterns: split_patterns(&row.get::<_, String>(4)?),
+                last_event_id: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -955,6 +994,27 @@ fn repair_legacy_text_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Record watcher state and per-folder exclusions.
+fn migrate_v6_to_v7(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE folders ADD COLUMN exclude_patterns TEXT NOT NULL DEFAULT '';
+         ALTER TABLE folders ADD COLUMN last_event_id INTEGER;",
+    )?;
+    tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn split_patterns(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -1083,7 +1143,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);
@@ -1158,7 +1218,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(db.stats().unwrap().segments, 1);
         assert_eq!(db.count_matches("stored").unwrap(), 0);
         assert_eq!(db.count_matches("pdf").unwrap(), 1);
@@ -1263,7 +1323,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let has_source_location: i64 = db
             .conn

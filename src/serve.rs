@@ -3,17 +3,18 @@
 //! One process; one serialized SQLite writer; per-folder cancellation.
 //! No FFI. Falls back to one-shot CLI in the GUI if unavailable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::index::{self, Db, Progress, Status};
+use crate::index::{self, Db, Progress, Status, watch};
 use crate::search;
 
 struct Task {
@@ -35,6 +36,28 @@ pub fn run(db_path: &Path) -> Result<()> {
     let db_gate: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let search_cache = Arc::new(search::live::Cache::default());
     let search_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+
+    let (watch_tx, watch_rx) = mpsc::channel();
+    let watchers = Arc::new(WatcherManager::new(watch_tx));
+    start_refresh_worker(db_path.clone(), db_gate.clone(), watch_rx);
+    if watch_enabled() {
+        match Db::open_shared(&db_path, db_gate.clone()) {
+            Ok(db) => {
+                if let Ok(folders) = db.folders() {
+                    for folder in folders {
+                        watchers.ensure(
+                            Path::new(&folder.path),
+                            folder
+                                .last_event_id
+                                .filter(|id| *id > 0)
+                                .map(|id| id as u64),
+                        );
+                    }
+                }
+            }
+            Err(err) => eprintln!("findside: could not start folder watchers: {err:#}"),
+        }
+    }
 
     let stdin = std::io::stdin();
 
@@ -108,7 +131,13 @@ pub fn run(db_path: &Path) -> Result<()> {
                 if let Some(folder) = &folder {
                     cancel_folder(&tasks, folder);
                 }
-                match do_remove_folder(&db_path, &db_gate, folder.clone()) {
+                let result = do_remove_folder(&db_path, &db_gate, folder.clone());
+                if let Some(folder) = &folder
+                    && result.as_ref().is_ok_and(|removed| removed.removed)
+                {
+                    watchers.remove(folder);
+                }
+                match result {
                     Ok(result) => emit(
                         &out,
                         json!({
@@ -153,6 +182,7 @@ pub fn run(db_path: &Path) -> Result<()> {
                         id.clone(),
                         folder,
                         &params,
+                        &watchers,
                     );
                 }
                 None => emit(&out, json!({"id": id, "error": "missing folder"})),
@@ -169,6 +199,7 @@ pub fn run(db_path: &Path) -> Result<()> {
                         id.clone(),
                         folder,
                         &params,
+                        &watchers,
                     );
                     // Adding is fire-and-forget: the caller gets an immediate
                     // acknowledgement while progress continues with this id.
@@ -184,6 +215,155 @@ pub fn run(db_path: &Path) -> Result<()> {
     }
 
     cancel_all(&tasks);
+    watchers.stop_all();
+    Ok(())
+}
+
+fn watch_enabled() -> bool {
+    !matches!(
+        std::env::var("FINDSIDE_NO_WATCH").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// Owns one FSEvents stream per indexed folder. Streams are created lazily as
+/// folders are added and recreated from the persisted event id after a restart.
+struct WatcherManager {
+    streams: Mutex<HashMap<String, watch::Watcher>>,
+    sender: mpsc::Sender<watch::Batch>,
+}
+
+impl WatcherManager {
+    fn new(sender: mpsc::Sender<watch::Batch>) -> Self {
+        Self {
+            streams: Mutex::new(HashMap::new()),
+            sender,
+        }
+    }
+
+    fn ensure(&self, folder: &Path, since: Option<u64>) {
+        if !watch_enabled() {
+            return;
+        }
+        let key = folder_key(folder);
+        let mut streams = self.streams.lock().unwrap();
+        if streams.contains_key(&key) {
+            return;
+        }
+        match watch::Watcher::start(folder, since, self.sender.clone()) {
+            Ok(watcher) => {
+                streams.insert(key, watcher);
+            }
+            Err(err) => eprintln!("findside: could not watch {}: {err:#}", folder.display()),
+        }
+    }
+
+    fn remove(&self, folder: &Path) {
+        let key = folder_key(folder);
+        let watcher = self.streams.lock().unwrap().remove(&key);
+        drop(watcher);
+    }
+
+    fn stop_all(&self) {
+        let streams = std::mem::take(&mut *self.streams.lock().unwrap());
+        drop(streams);
+    }
+}
+
+struct PendingRefresh {
+    folder: PathBuf,
+    paths: HashSet<PathBuf>,
+    event_id: u64,
+    full_scan: bool,
+    last: Instant,
+}
+
+fn start_refresh_worker(db_path: PathBuf, gate: Arc<Mutex<()>>, receiver: Receiver<watch::Batch>) {
+    std::thread::spawn(move || {
+        let mut pending: HashMap<String, PendingRefresh> = HashMap::new();
+        loop {
+            let batch = if pending.is_empty() {
+                match receiver.recv() {
+                    Ok(batch) => Some(batch),
+                    Err(_) => break,
+                }
+            } else {
+                match receiver.recv_timeout(Duration::from_millis(150)) {
+                    Ok(batch) => Some(batch),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            };
+
+            if let Some(batch) = batch {
+                let key = folder_key(&batch.folder);
+                let entry = pending.entry(key).or_insert_with(|| PendingRefresh {
+                    folder: batch.folder.clone(),
+                    paths: HashSet::new(),
+                    event_id: 0,
+                    full_scan: false,
+                    last: Instant::now(),
+                });
+                entry.paths.extend(batch.paths);
+                entry.event_id = entry.event_id.max(batch.event_id);
+                entry.full_scan |= batch.full_scan;
+                entry.last = Instant::now();
+            }
+
+            let now = Instant::now();
+            let ready = pending
+                .iter()
+                .filter(|(_, entry)| now.duration_since(entry.last) >= Duration::from_millis(400))
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            for key in ready {
+                if let Some(entry) = pending.remove(&key)
+                    && let Err(err) = refresh_folder(&db_path, &gate, entry)
+                {
+                    eprintln!("findside: folder refresh failed: {err:#}");
+                }
+            }
+        }
+    });
+}
+
+fn refresh_folder(db_path: &Path, gate: &Arc<Mutex<()>>, entry: PendingRefresh) -> Result<()> {
+    let folder = std::fs::canonicalize(&entry.folder).unwrap_or(entry.folder);
+    let folder_path = folder
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("watched folder is not valid UTF-8"))?;
+    let db = Db::open_shared(db_path, gate.clone())?;
+    let Some(known) = db
+        .folders()?
+        .into_iter()
+        .find(|known| known.path == folder_path)
+    else {
+        return Ok(());
+    };
+    let folder_id = known.id;
+    let excludes = known.exclude_patterns;
+    let options = index::Options {
+        folder,
+        allow_network: false,
+        force: false,
+        video_frames: true,
+        video_frame_interval: index::DEFAULT_FRAME_INTERVAL,
+        max_video_frames: index::DEFAULT_MAX_VIDEO_FRAMES,
+        skip_problems: false,
+        exclude_patterns: excludes,
+        only_problems: index::ProblemFilter::None,
+    };
+    let mut progress = |_event: Progress| {};
+    if entry.full_scan {
+        index::run_with_cancel(&db, &options, &mut progress, None)?;
+    } else {
+        let paths = entry.paths.into_iter().collect::<Vec<_>>();
+        index::run_paths(&db, &options, &paths, &mut progress, None)?;
+    }
+    if entry.event_id > 0 {
+        db.set_last_event_id(folder_id, entry.event_id.min(i64::MAX as u64) as i64)?;
+    }
     Ok(())
 }
 
@@ -197,7 +377,9 @@ fn start_index_folder(
     id: Value,
     folder: PathBuf,
     params: &Value,
+    watchers: &Arc<WatcherManager>,
 ) {
+    watchers.ensure(&folder, None);
     let cancel = Arc::new(AtomicBool::new(false));
     let key = folder_key(&folder);
 
