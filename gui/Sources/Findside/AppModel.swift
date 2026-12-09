@@ -205,6 +205,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var engineError: String?
 
     private var searchTask: Task<Void, Never>?
+    /// One force-press can emit several pressure-stage-2 events; trigger once.
+    private var forceClickTriggered = false
     /// Per-folder indexing; adding/removing other folders doesn't cancel these.
     private var indexTasks: [String: Task<Void, Never>] = [:]
     /// All per-folder states, including folders not currently displayed.
@@ -381,9 +383,17 @@ final class AppModel: ObservableObject {
         guard pressureMonitor == nil else { return }
         pressureMonitor = NSEvent.addLocalMonitorForEvents(matching: .pressure) {
             [weak self] event in
-            guard event.stage == 2 else { return event }
-            Task { @MainActor in
-                self?.handleDeepClick()
+            guard let self else { return event }
+            if event.stage >= 2 {
+                let shouldTrigger = !forceClickTriggered
+                forceClickTriggered = true
+                if shouldTrigger {
+                    Task { @MainActor in
+                        self.handleDeepClick()
+                    }
+                }
+            } else {
+                forceClickTriggered = false
             }
             return event
         }
@@ -392,7 +402,7 @@ final class AppModel: ObservableObject {
     private func handleDeepClick() {
         guard activeSheet == nil, pendingFolderRemoval == nil else { return }
         guard selectedHit != nil else { return }
-        toggleQuickLook()
+        showQuickLook()
     }
 
     // MARK: - Onboarding
@@ -1109,9 +1119,9 @@ final class AppModel: ObservableObject {
     }
 
     /// Finder-style Quick Look for selected file. Does not alter selection/open.
-    func toggleQuickLook() {
+    func showQuickLook(for target: SearchHit? = nil) {
         guard activeSheet == nil else { return }
-        guard let hit = selectedHit else { return }
+        guard let hit = target ?? selectedHit else { return }
         let url = URL(fileURLWithPath: hit.path)
         guard FileManager.default.fileExists(atPath: url.path) else {
             alert = AlertState(
@@ -1133,7 +1143,16 @@ final class AppModel: ObservableObject {
         }
         let selectedPath = url.standardizedFileURL.path
         let index = urls.firstIndex(where: { $0.standardizedFileURL.path == selectedPath }) ?? 0
-        QuickLookPresenter.shared.toggle(urls: urls.isEmpty ? [url] : urls, index: index)
+        QuickLookPresenter.shared.present(urls: urls.isEmpty ? [url] : urls, index: index)
+    }
+
+    /// Space toggles Quick Look; force-press calls `showQuickLook`, never hide.
+    func toggleQuickLook() {
+        if QuickLookPresenter.shared.isVisible {
+            QuickLookPresenter.shared.hide()
+            return
+        }
+        showQuickLook()
     }
 
     // MARK: - File actions

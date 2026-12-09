@@ -186,7 +186,7 @@ struct DetailView: View {
                                 }
                                 Button("Quick Look") {
                                     model.selection = hit.id
-                                    model.toggleQuickLook()
+                                    model.showQuickLook(for: hit)
                                 }
                                 Button("Open in Default App") { model.open(hit) }
                                 Button("Show in Finder") { model.reveal(hit) }
@@ -209,7 +209,7 @@ struct DetailView: View {
                     }
                 }
                 .listStyle(.inset)
-                .onKeyPress(.space) {
+                .onKeyPress(.space, phases: .down) { _ in
                     guard model.activeSheet == nil, model.pendingFolderRemoval == nil else { return .ignored }
                     model.toggleQuickLook()
                     return .handled

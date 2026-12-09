@@ -4,10 +4,13 @@ import QuickLookUI
 import SwiftUI
 
 /// Finder-style Quick Look via the shared native QLPreviewPanel.
-final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
+final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     static let shared = QuickLookPresenter()
 
     private var items: [NSURL] = []
+    /// Where keyboard + selection should return when preview closes.
+    private weak var sourceWindow: NSWindow?
+    private weak var sourceResponder: NSResponder?
     /// Keep the responder inserted at the end of the window's responder chain;
     /// QLPreviewPanel asks the chain for a QLPreviewPanelController before it
     /// will show.
@@ -19,22 +22,31 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
 
     func toggle(urls: [URL], index: Int) {
         if isVisible {
-            QLPreviewPanel.shared()?.orderOut(nil)
+            hide()
         } else {
             present(urls: urls, index: index)
         }
     }
 
+    /// `present` is idempotent. Repeated force-press events update the current
+    /// preview instead of accidentally toggling it closed.
     func present(urls: [URL], index: Int) {
         guard !urls.isEmpty else { return }
         items = urls.map { $0 as NSURL }
 
-        if let window = NSApp?.keyWindow ?? NSApp?.mainWindow {
-            installController(for: window)
+        let wasVisible = isVisible
+        if !wasVisible {
+            let source = NSApp?.keyWindow ?? NSApp?.mainWindow
+            sourceWindow = source
+            sourceResponder = source?.firstResponder
+            if let source {
+                installController(for: source)
+            }
         }
 
         guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self
+        panel.delegate = self
         panel.currentPreviewItemIndex = min(max(0, index), items.count - 1)
         panel.reloadData()
 
@@ -44,7 +56,23 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
     }
 
     func hide() {
-        QLPreviewPanel.shared()?.orderOut(nil)
+        guard let panel = QLPreviewPanel.shared() else { return }
+        panel.orderOut(nil)
+        restoreSourceFocus()
+    }
+
+    private func restoreSourceFocus() {
+        let window = sourceWindow
+        let responder = sourceResponder
+        sourceWindow = nil
+        sourceResponder = nil
+
+        // Never pull the user back into Findside after they switched apps.
+        guard NSApp?.isActive == true, let window else { return }
+        window.makeKey()
+        if let responder {
+            window.makeFirstResponder(responder)
+        }
     }
 
     private func installController(for window: NSWindow) {
@@ -65,6 +93,12 @@ final class QuickLookPresenter: NSObject, QLPreviewPanelDataSource {
 
     func previewPanel(_ panel: QLPreviewPanel, previewItemAt index: Int) -> QLPreviewItem {
         items[index]
+    }
+}
+
+extension QuickLookPresenter {
+    func windowDidClose(_ notification: Notification) {
+        restoreSourceFocus()
     }
 }
 
