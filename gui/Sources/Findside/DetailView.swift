@@ -20,6 +20,9 @@ struct DetailView: View {
                 searchFieldFocused = true
             }
             .toolbar { toolbarContent }
+            // Keep active filters in a persistent strip directly beneath the
+            // toolbar; result-state changes cannot recenter or displace them.
+            .safeAreaInset(edge: .top, spacing: 0) { scopeInset }
             .safeAreaInset(edge: .bottom, spacing: 0) { resultBar }
             .sheet(item: $model.activeSheet) { sheet in
                 switch sheet {
@@ -92,13 +95,19 @@ struct DetailView: View {
 
     // MARK: - Search results
 
-    private var searchResults: some View {
-        VStack(spacing: 0) {
-            if hasFilter {
+    @ViewBuilder
+    private var scopeInset: some View {
+        if hasFilter {
+            VStack(spacing: 0) {
                 scopeBar
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Divider()
             }
+        }
+    }
 
+    private var searchResults: some View {
+        VStack(spacing: 0) {
             if let note = model.liveTextNote {
                 partialResultsBanner(note)
                 Divider()
@@ -366,10 +375,7 @@ struct DetailView: View {
                     }
                 }
             } label: {
-                Label(
-                    model.kindFilter == .all ? "Filter" : model.kindFilter.title,
-                    systemImage: "line.3.horizontal.decrease.circle"
-                )
+                Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
             }
             .help("Filter results by kind")
         }
