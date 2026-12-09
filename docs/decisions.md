@@ -656,3 +656,25 @@ every path that adds, edits, removes, or excludes a text file. It is rebuilt on 
 trusted blindly: snippets and highlights are recomputed from the file, so a stale posting can
 surface a file but cannot fabricate matching text. The walk mode remains the fallback and the
 definition of correctness.
+
+## ADR-30: Speech transcription runs in a disposable helper process
+
+**Decision.** Audio and video transcription no longer runs inside the daemon. `pipeline` spawns the
+same executable with the hidden `transcribe-one <file>` command, reads its JSON segments, and
+enforces a deadline derived from the media duration (capped at 30 minutes per file). The helper
+writes its result and calls `exit(0)` immediately; the parent kills it if it overruns. Unit tests
+keep the in-process path because the test harness cannot re-enter itself as the helper.
+
+**Why.** On current macOS, a `SFSpeechURLRecognitionRequest` whose local service reports
+`kAFAssistantErrorDomain 1101` can leave the Speech client retrying `stopSpeech` forever. It logs
+the same error tens of thousands of times per second and pins two cores, long after the folder is
+marked indexed. Skipping `cancel()` after a final result, cancelling only unfinished tasks, and the
+recognizer's lifetime were each tested and did not stop it. A process boundary does: the long-lived
+daemon stays at 0% CPU while idle, and `_exit` reclaims the leaked Speech threads. The same boundary
+keeps a wedged recognition from blocking `ping`/`status` or the next folder.
+
+**Cost.** One short-lived process per media file; extraction is already the slow part, and the
+helper is reaped immediately. The parent must drain stdout/stderr and reap on timeout, and the
+executable path must resolve back to the bundled binary so Speech permission still applies. A
+legitimate transcript larger than a pipe buffer is safe because both streams are drained
+concurrently.

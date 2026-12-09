@@ -56,6 +56,17 @@ enum Command {
         #[arg(long)]
         allow_network: bool,
     },
+    /// Internal helper: transcribe one media file in a disposable process.
+    ///
+    /// Speech's local client can keep retrying teardown forever after a bad
+    /// request, which pegs a core for the life of the process. Running it in a
+    /// child that exits immediately contains that leak to the media file.
+    #[command(name = "transcribe-one", hide = true)]
+    TranscribeOne {
+        path: PathBuf,
+        #[arg(long)]
+        allow_network: bool,
+    },
     /// Walk a folder and add its contents to the index.
     Index {
         /// Folder to index. Opens the picker when omitted.
@@ -164,6 +175,33 @@ fn main() {
     }
 }
 
+/// Serialized shape shared with `pipeline`'s media helper.
+#[derive(Serialize)]
+struct TranscribedSegment {
+    start: f64,
+    text: String,
+}
+
+/// Transcribe in a throwaway process. The child always exits right after it
+/// writes its result, so any Speech client that keeps retrying teardown cannot
+/// outlive this one media file.
+fn run_transcribe_one(path: &Path, allow_network: bool) -> Result<()> {
+    let segments = macos::audio::transcribe(path, allow_network)?;
+    let output = segments
+        .into_iter()
+        .map(|segment| TranscribedSegment {
+            start: segment.start,
+            text: segment.text,
+        })
+        .collect::<Vec<_>>();
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &output)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    drop(stdout);
+    std::process::exit(0);
+}
+
 fn run() -> Result<()> {
     macos::init_app()?;
     let cli = Cli::parse();
@@ -227,6 +265,10 @@ fn run() -> Result<()> {
             path,
             allow_network,
         } => probe::run(&path, allow_network)?,
+        Command::TranscribeOne {
+            path,
+            allow_network,
+        } => run_transcribe_one(&path, allow_network)?,
         Command::Index {
             folder,
             force,

@@ -77,6 +77,15 @@ pub fn track_count(asset: &AVAsset, media_type: &NSString) -> Result<usize> {
         .map_err(|message| anyhow::anyhow!("could not inspect media tracks: {message}"))
 }
 
+/// Duration in seconds for a media file.
+#[cfg(not(test))]
+pub fn duration(path: &Path) -> Result<f64> {
+    let url = file_url(path)?;
+    // SAFETY: The URL points at an existing media file.
+    let asset = unsafe { AVURLAsset::assetWithURL(&url) };
+    load_duration(&asset)
+}
+
 pub fn has_audio_track(path: &Path) -> Result<bool> {
     // SAFETY: This is a framework-provided static.
     let media_type = unsafe { AVMediaTypeAudio }.context("audio media type is unavailable")?;

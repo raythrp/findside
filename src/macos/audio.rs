@@ -220,8 +220,14 @@ fn recognize_clip(
 
     let timeout = Duration::from_secs((length * 6.0) as u64 + 60);
     let outcome = util::wait_for(&rx, timeout);
-    // SAFETY: Cancelling a finished task is a no-op.
-    unsafe { task.cancel() };
+    // Cancelling a task that already delivered its final result makes the
+    // macOS Speech framework retry its teardown forever: it logs
+    // kAFAssistantErrorDomain 1101 from `stopSpeech` in a tight loop and pegs a
+    // core long after indexing finishes. Only cancel tasks that did not finish.
+    if !matches!(&outcome, Some(Ok(_))) {
+        // SAFETY: Cancelling an unfinished task is supported.
+        unsafe { task.cancel() };
+    }
 
     match outcome {
         Some(Ok(text)) => Ok(text),

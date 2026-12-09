@@ -275,8 +275,11 @@ cache (see ADR-26), so edited text appears without a reindex. On a real 3,800-fi
 of extracted text compressed to 5.33 MB (19.5%) and the whole database settled at **31.4 MB**;
 decoding 200 blobs takes about 8 ms.
 
-Folder freshness is event-driven: FSEvents streams reconcile changed paths within roughly a second,
-and a restart resumes from the last persisted event ID. The plain-text token index is contentless,
+Media transcription runs in a short-lived helper process. That boundary contains a macOS Speech
+bug where a failed request can retry its teardown forever and peg two cores even after indexing
+finishes; the helper exits as soon as the transcript is written. Folder freshness is event-driven:
+FSEvents streams reconcile changed paths within roughly a second, and a restart resumes from the
+last persisted event ID. The plain-text token index is contentless,
 so it costs postings but no duplicated text; `auto` only switches to it past 20,000 text files or
 128 MB, where the one-second walk would otherwise return partial results.
 

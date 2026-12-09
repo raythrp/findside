@@ -8,9 +8,19 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+#[cfg(not(test))]
+use serde::Deserialize;
 
 use crate::extract::Kind;
 use crate::macos;
+
+/// Shape printed by the hidden `transcribe-one` helper.
+#[cfg(not(test))]
+#[derive(Deserialize)]
+struct HelperSegment {
+    start: f64,
+    text: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -231,11 +241,120 @@ pub fn extract_with_progress(
             })
         }
         Kind::Audio => {
-            let segments = macos::audio::transcribe(path, options.allow_network)?;
+            let segments = transcribe_media(path, options.allow_network)?;
             Ok(media(segments, Source::Audio))
         }
         Kind::Video => extract_video(path, options),
     }
+}
+
+/// Transcribe through a disposable helper process.
+///
+/// macOS Speech's local client can keep retrying a failed teardown forever,
+/// logging `kAFAssistantErrorDomain 1101` at tens of thousands of lines per
+/// second and pegging multiple cores for the life of the process. The helper
+/// does the Speech work and calls `exit` the moment it has results, so those
+/// framework threads cannot outlive the media file. Unit tests run in-process
+/// because the test harness cannot re-enter itself as the helper.
+#[cfg(test)]
+fn transcribe_media(path: &Path, allow_network: bool) -> Result<Vec<macos::audio::Segment>> {
+    macos::audio::transcribe(path, allow_network)
+}
+
+#[cfg(not(test))]
+fn transcribe_media(path: &Path, allow_network: bool) -> Result<Vec<macos::audio::Segment>> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let exe = std::env::current_exe()
+        .context("could not locate the findside executable for transcription")?;
+    let mut command = Command::new(exe);
+    command
+        .arg("transcribe-one")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if allow_network {
+        command.arg("--allow-network");
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "could not start the transcription helper for {}",
+            path.display()
+        )
+    })?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("transcription helper stdout was not captured")?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stdout.read_to_end(&mut buffer).map(|_| buffer)
+    });
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("transcription helper stderr was not captured")?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stderr.read_to_end(&mut buffer).map(|_| buffer)
+    });
+
+    let deadline = Instant::now() + media_deadline(path);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "timed out transcribing {} (Speech did not finish)",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let output = stdout_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("transcription helper reader failed"))??;
+    let errors = stderr_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("transcription helper reader failed"))??;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&errors);
+        bail!(
+            "speech transcription failed for {}: {}",
+            path.display(),
+            detail.trim()
+        );
+    }
+    let parsed: Vec<HelperSegment> = serde_json::from_slice(&output).with_context(|| {
+        format!(
+            "transcription helper returned invalid output for {}",
+            path.display()
+        )
+    })?;
+    Ok(parsed
+        .into_iter()
+        .map(|segment| macos::audio::Segment {
+            start: segment.start,
+            text: segment.text,
+        })
+        .collect())
+}
+
+/// Generous upper bound for one media file. Normal on-device recognition runs
+/// well below this; the cap only stops a wedged Speech request.
+#[cfg(not(test))]
+fn media_deadline(path: &Path) -> std::time::Duration {
+    let seconds = macos::media::duration(path).unwrap_or(600.0);
+    let bounded = (seconds * 8.0 + 300.0).min(30.0 * 60.0);
+    std::time::Duration::from_secs_f64(bounded.max(300.0))
 }
 
 fn extract_video(path: &Path, options: &Options) -> Result<Extraction> {
@@ -243,7 +362,7 @@ fn extract_video(path: &Path, options: &Options) -> Result<Extraction> {
     let mut audio_error = None;
 
     if macos::media::has_audio_track(path).unwrap_or(false) {
-        match macos::audio::transcribe(path, options.allow_network) {
+        match transcribe_media(path, options.allow_network) {
             Ok(audio) => segments.extend(audio_segments(audio)),
             Err(err) => audio_error = Some(err),
         }
