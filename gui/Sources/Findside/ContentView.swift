@@ -11,6 +11,10 @@ struct ContentView: View {
             DetailView(model: model)
         }
         .navigationSplitViewStyle(.balanced)
+        .inspector(isPresented: $model.showInspector) {
+            ResultInspector(model: model)
+                .inspectorColumnWidth(min: 240, ideal: 300, max: 420)
+        }
         .sheet(
             isPresented: Binding(
                 get: { model.didStart && !model.hasCompletedOnboarding },

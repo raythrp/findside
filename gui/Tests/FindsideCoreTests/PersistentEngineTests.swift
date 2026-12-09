@@ -116,7 +116,7 @@ final class PersistentEngineTests: XCTestCase {
 
         let engine = try PersistentEngine(cliURL: script)
         let response = try await engine.search(
-            "alpha", limit: 5, excludePatterns: ["*.log"])
+            "alpha", limit: 5, excludePatterns: ["*.log"], scanBudgetMultiplier: 3)
         XCTAssertEqual(response.liveTextPartial, true)
         XCTAssertEqual(response.liveTextScannedBytes, 67_108_864)
         XCTAssertEqual(response.liveTextCandidates, 42)
@@ -125,6 +125,10 @@ final class PersistentEngineTests: XCTestCase {
         XCTAssertTrue(
             forwarded.contains("\"excludePatterns\":[\"*.log\"]"),
             "request did not carry excludes: \(forwarded)"
+        )
+        XCTAssertTrue(
+            forwarded.contains("\"scanBudgetMultiplier\":3"),
+            "request did not carry scan budget: \(forwarded)"
         )
         await engine.shutdown()
     }

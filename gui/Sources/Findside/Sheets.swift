@@ -1,3 +1,4 @@
+import AppKit
 import FindsideCore
 import Foundation
 import SwiftUI
@@ -185,6 +186,10 @@ struct ProblemsSheet: View {
         model.status?.problems ?? []
     }
 
+    private func matchingFolder(for problem: Problem) -> FolderInfo? {
+        model.folders.first { $0.path == problem.folder }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top) {
@@ -250,6 +255,18 @@ struct ProblemsSheet: View {
                             .background(Capsule().fill(Color.secondary.opacity(0.12)))
                     }
                     .padding(.vertical, 3)
+                    .contextMenu {
+                        Button("Copy Path") { copy(problem.path) }
+                        Button("Copy Reason") { copy(problem.reason ?? "No reason recorded.") }
+                        if let folder = matchingFolder(for: problem) {
+                            Button("Edit Folder Exclusions…") {
+                                model.openFolderExclusions(folder)
+                            }
+                        }
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: problem.path)])
+                        }
+                    }
                 }
                 .listStyle(.inset)
             }
@@ -286,4 +303,9 @@ struct ProblemsSheet: View {
         }
         .frame(width: 700, height: 480)
     }
+}
+
+private func copy(_ value: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(value, forType: .string)
 }

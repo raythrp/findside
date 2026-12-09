@@ -67,6 +67,9 @@ struct FindsideApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(model.selectedHit == nil)
 
+                Button("Toggle Inspector") { model.showInspector.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+
                 Divider()
 
                 Button("Reindex All Folders") {
@@ -74,10 +77,7 @@ struct FindsideApp: App {
                 }
                 .disabled(!model.canReindex || model.isReindexing || model.hasActiveIndexing)
 
-                Button("Clear Filters") {
-                    model.kindFilter = .all
-                    model.folderFilter = nil
-                }
+                Button("Clear Filters") { model.clearFilters() }
                 .disabled(model.kindFilter == .all && model.folderFilter == nil)
             }
 

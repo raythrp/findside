@@ -90,7 +90,8 @@ public actor PersistentEngine {
         _ query: String,
         limit: Int,
         prefixLast: Bool = true,
-        excludePatterns: [String] = []
+        excludePatterns: [String] = [],
+        scanBudgetMultiplier: Int = 1
     ) async throws -> SearchResponse {
         let data = try await request(
             method: "search",
@@ -99,6 +100,7 @@ public actor PersistentEngine {
                 "limit": limit,
                 "prefixLast": prefixLast,
                 "excludePatterns": excludePatterns,
+                "scanBudgetMultiplier": max(1, scanBudgetMultiplier),
             ]
         )
         return try JSONDecoder().decode(SearchResponse.self, from: data)

@@ -4,10 +4,20 @@ import SwiftUI
 struct SidebarView: View {
     @ObservedObject var model: AppModel
 
-    private var folderSelection: Binding<String> {
+    private enum FolderScope: Hashable {
+        case all
+        case folder(String)
+    }
+
+    private var folderSelection: Binding<FolderScope> {
         Binding(
-            get: { model.folderFilter ?? "" },
-            set: { model.folderFilter = $0.isEmpty ? nil : $0 }
+            get: { model.folderFilter.map(FolderScope.folder) ?? .all },
+            set: { scope in
+                switch scope {
+                case .all: model.folderFilter = nil
+                case .folder(let path): model.folderFilter = path
+                }
+            }
         )
     }
 
@@ -15,7 +25,7 @@ struct SidebarView: View {
         List(selection: folderSelection) {
             Section("Folders") {
                 Label("All Files", systemImage: "tray.full")
-                    .tag("")
+                    .tag(FolderScope.all)
 
                 Button {
                     model.chooseFolder()
@@ -27,9 +37,12 @@ struct SidebarView: View {
 
                 ForEach(model.folders) { folder in
                     Label(folder.displayName, systemImage: "folder")
-                        .tag(folder.path)
+                        .tag(FolderScope.folder(folder.path))
                         .help(folder.path)
                         .contextMenu {
+                            Button("Edit Folder Exclusions…") {
+                                model.openFolderExclusions(folder)
+                            }
                             // Only opens a confirmation; nothing is deleted here.
                             Button("Remove from Index…", role: .destructive) {
                                 model.requestRemoveFolderFromIndex(folder)

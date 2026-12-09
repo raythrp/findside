@@ -91,9 +91,10 @@ Files that disappear are removed from the index, but only when the whole folder 
 without errors — an unreadable directory (or ignore file) never looks like a mass deletion.
 `index --force` re-extracts everything.
 
-There is no filesystem watcher: the index is a snapshot from the last pass. Freshness comes from
-the incremental reindex when the app reopens (on by default), the manual **Reindex** button, or
-`findside index`.
+FSEvents keeps each indexed folder fresh: created, edited, renamed, and deleted files reconcile;
+`.findsideignore` changes trigger a full rescan; restart replays persisted event IDs. Freshness also
+comes from incremental reindex when the app reopens (on by default), the manual **Reindex** button,
+or `findside index`.
 
 Use `--db PATH` on any command to point at a different database, which is how tests and throwaway
 indexes stay away from the real one in Application Support.

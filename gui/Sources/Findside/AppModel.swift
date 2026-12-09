@@ -143,21 +143,31 @@ enum FindsideSheet: Identifiable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var query = "" {
-        didSet { scheduleSearch() }
+        didSet {
+            resultLimit = AppModel.pageSize
+            scheduleSearch()
+        }
     }
 
     @Published var kindFilter: KindFilter = .all {
-        didSet { scheduleSearch() }
+        didSet {
+            resultLimit = AppModel.pageSize
+            scheduleSearch()
+        }
     }
 
     /// Absolute path of the indexed folder to narrow to, or nil for all.
     @Published var folderFilter: String? {
-        didSet { scheduleSearch() }
+        didSet {
+            resultLimit = AppModel.pageSize
+            scheduleSearch()
+        }
     }
 
     @Published var selection: SearchHit.ID?
     @Published var activeSheet: FindsideSheet?
     @Published var searchFocusRequest = 0
+    @Published var showInspector = false
     /// The folder currently shown in the indexing progress UI. Other folders
     /// can keep indexing in the background.
     @Published private(set) var indexing: IndexingState?
@@ -171,6 +181,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var isSearching = false
     @Published private(set) var searchError: String?
     @Published private(set) var elapsedMs = 0
+    @Published private(set) var resultLimit = AppModel.pageSize
+    @Published private(set) var liveTextScannedBytes: Int64?
+    @Published private(set) var liveTextCandidates: Int?
     /// Set when live plain-text search hit its walk/byte/time budget. The
     /// result list is still usable, but it may be missing matches.
     @Published private(set) var liveTextNote: String?
@@ -467,7 +480,31 @@ final class AppModel: ObservableObject {
 
     // MARK: - Search
 
-    func scheduleSearch(delay: Duration = .milliseconds(180)) {
+    static let pageSize = 250
+    private static let maxScanBudgetMultiplier = 4
+
+    var canLoadMoreResults: Bool {
+        hasSearchText && !isSearching && searchError == nil && hits.count >= resultLimit
+    }
+
+    func clearFilters() {
+        kindFilter = .all
+        folderFilter = nil
+    }
+
+    func loadMoreResults() {
+        resultLimit += Self.pageSize
+        scheduleSearch(delay: .zero)
+    }
+
+    func retryPartialResults() {
+        scheduleSearch(delay: .zero, scanBudgetMultiplier: Self.maxScanBudgetMultiplier)
+    }
+
+    func scheduleSearch(
+        delay: Duration = .milliseconds(180),
+        scanBudgetMultiplier: Int = 1
+    ) {
         searchGeneration += 1
         let generation = searchGeneration
         searchTask?.cancel()
@@ -478,6 +515,8 @@ final class AppModel: ObservableObject {
             searchError = nil
             elapsedMs = 0
             liveTextNote = nil
+            liveTextScannedBytes = nil
+            liveTextCandidates = nil
             return
         }
         guard engine != nil || persistentEngine != nil else {
@@ -490,6 +529,8 @@ final class AppModel: ObservableObject {
         isSearching = true
         searchError = nil
         liveTextNote = nil
+        liveTextScannedBytes = nil
+        liveTextCandidates = nil
 
         searchTask = Task { [weak self] in
             if delay > .zero {
@@ -499,7 +540,10 @@ final class AppModel: ObservableObject {
 
             do {
                 guard let self else { return }
-                let response = try await self.performSearch(composed)
+                let response = try await self.performSearch(
+                    composed,
+                    scanBudgetMultiplier: scanBudgetMultiplier
+                )
                 guard !Task.isCancelled, generation == self.searchGeneration else {
                     return
                 }
@@ -508,6 +552,8 @@ final class AppModel: ObservableObject {
                 liveTextNote = response.liveTextPartial == true
                     ? (response.liveTextNote ?? "Plain-text search was partial.")
                     : nil
+                liveTextScannedBytes = response.liveTextScannedBytes
+                liveTextCandidates = response.liveTextCandidates
                 isSearching = false
                 searchError = nil
                 if let selection, !hits.contains(where: { $0.id == selection }) {
@@ -521,23 +567,33 @@ final class AppModel: ObservableObject {
                 isSearching = false
                 searchError = error.localizedDescription
                 liveTextNote = nil
+                liveTextScannedBytes = nil
+                liveTextCandidates = nil
             }
         }
     }
 
     // MARK: - Status
 
-    private func performSearch(_ composed: String) async throws -> SearchResponse {
+    private func performSearch(
+        _ composed: String,
+        scanBudgetMultiplier: Int = 1
+    ) async throws -> SearchResponse {
+        let scanBudgetMultiplier = min(max(1, scanBudgetMultiplier), Self.maxScanBudgetMultiplier)
         if let persistentEngine {
             do {
                 return try await persistentEngine.search(
-                    composed, limit: 250, excludePatterns: excludePatterns)
+                    composed,
+                    limit: resultLimit,
+                    excludePatterns: excludePatterns,
+                    scanBudgetMultiplier: scanBudgetMultiplier
+                )
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 // The daemon may have exited; the one-shot CLI still works.
                 if let engine {
                     return try await engine.search(
-                        composed, limit: 250, excludePatterns: excludePatterns)
+                        composed, limit: resultLimit, excludePatterns: excludePatterns)
                 }
                 throw error
             }
@@ -546,7 +602,7 @@ final class AppModel: ObservableObject {
             throw EngineError(engineError ?? "The findside engine is unavailable.")
         }
         return try await engine.search(
-            composed, limit: 250, excludePatterns: excludePatterns)
+            composed, limit: resultLimit, excludePatterns: excludePatterns)
     }
 
     private func performStatus() async throws -> StatusResponse {
@@ -739,6 +795,27 @@ final class AppModel: ObservableObject {
 
     /// Request removal; does NOT delete. A confirmation popup must call
     /// `confirmRemoveFolderFromIndex()`.
+    /// Open (creating when needed) this folder's `.findsideignore`. FSEvents
+    /// reconciliation + watcher rescan picks up changes; explicit reindex can
+    /// force immediate pruning if desired.
+    func openFolderExclusions(_ folder: FolderInfo) {
+        let root = URL(fileURLWithPath: folder.path)
+        let url = root.appendingPathComponent(".findsideignore")
+        do {
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try Data().write(to: url)
+            }
+            if !NSWorkspace.shared.open(url) {
+                throw EngineError("No application claimed `.findsideignore`.")
+            }
+        } catch {
+            alert = AlertState(
+                title: "Could not open folder exclusions",
+                message: error.localizedDescription
+            )
+        }
+    }
+
     func requestRemoveFolderFromIndex(_ folder: FolderInfo) {
         pendingFolderRemoval = folder
     }

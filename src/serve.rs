@@ -583,6 +583,13 @@ fn do_search(
         options.text_mode = search::live::TextMode::parse(mode)
             .ok_or_else(|| anyhow::anyhow!("unknown text mode: {mode}"))?;
     }
+    let scan_budget_multiplier = params
+        .get("scanBudgetMultiplier")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    options.byte_budget = options.byte_budget.saturating_mul(scan_budget_multiplier);
+    options.time_budget *= scan_budget_multiplier as u32;
     let search_results = search::run(&db, &parsed, limit, &options, cache, cancel)?;
     let hits = &search_results.hits;
 

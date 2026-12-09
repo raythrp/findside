@@ -4,7 +4,7 @@ import SwiftUI
 struct HighlightedText: View {
     let raw: String
     var font: Font = .body
-    var highlight: Color = .yellow
+    var highlight: Color = FindsideMatch.highlight
 
     var body: some View {
         Text(attributed)
@@ -18,8 +18,8 @@ struct HighlightedText: View {
             var chunk = AttributedString(part.text)
             if part.isMatch {
                 chunk.font = font.weight(.semibold)
-                chunk.backgroundColor = highlight.opacity(0.32)
-                chunk.foregroundColor = .primary
+                chunk.backgroundColor = highlight
+                chunk.foregroundColor = FindsideMatch.foreground
             }
             output.append(chunk)
         }
@@ -63,7 +63,7 @@ struct ResultBadge: View {
     var symbol: String?
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: FindsideSpacing.xSmall) {
             if let symbol {
                 Image(systemName: symbol)
                     .imageScale(.small)
@@ -71,11 +71,11 @@ struct ResultBadge: View {
             }
             Text(title)
         }
-        .font(.caption)
+        .font(FindsideTypeScale.caption)
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .padding(.horizontal, FindsideSpacing.xSmall + 2)
+        .padding(.vertical, FindsideSpacing.xSmall / 2)
         .background(Capsule().fill(Color.secondary.opacity(0.12)))
     }
 }
@@ -84,23 +84,23 @@ struct HitRow: View {
     let hit: SearchHit
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: FindsideSpacing.medium) {
             Image(systemName: KindAppearance.symbol(for: hit.kind))
                 .font(.system(size: 19))
                 .foregroundStyle(.secondary)
                 .frame(width: 26, height: 24)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: FindsideSpacing.xSmall) {
                 HighlightedText(raw: hit.nameHighlight)
-                    .font(.body.weight(.medium))
+                    .font(FindsideTypeScale.result)
                     .lineLimit(1)
                     .truncationMode(.middle)
 
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: FindsideSpacing.small) {
                         matchMetadata
-                        Spacer(minLength: 8)
+                        Spacer(minLength: FindsideSpacing.small)
                         typeAndDate
                     }
                     VStack(alignment: .leading, spacing: 4) {
@@ -117,20 +117,20 @@ struct HitRow: View {
                     .allowsHitTesting(false)
 
                 if let snippet = hit.snippet, !snippet.isEmpty {
-                    HighlightedText(raw: snippet, font: .callout, highlight: .accentColor)
+                    HighlightedText(raw: snippet, font: FindsideTypeScale.snippet, highlight: FindsideMatch.highlight)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .allowsHitTesting(false)
                 }
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, FindsideSpacing.xSmall + 2)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
     }
 
     private var matchMetadata: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: FindsideSpacing.small) {
             ResultBadge(
                 title: hit.isNameMatch ? "Filename match" : "Content match",
                 symbol: hit.isNameMatch ? "text.magnifyingglass" : "doc.text.magnifyingglass"
@@ -147,7 +147,7 @@ struct HitRow: View {
     }
 
     private var typeAndDate: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .firstTextBaseline, spacing: FindsideSpacing.small) {
             Text(KindAppearance.label(for: hit.kind))
             Text(hit.modified)
                 .monospacedDigit()
@@ -172,7 +172,7 @@ struct FilterChip: View {
     let clear: () -> Void
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: FindsideSpacing.xSmall + 1) {
             Image(systemName: symbol)
                 .accessibilityHidden(true)
             Text(title)
@@ -185,8 +185,8 @@ struct FilterChip: View {
             .accessibilityLabel("Remove filter")
         }
         .font(.caption)
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.horizontal, FindsideSpacing.medium - 3)
+        .padding(.vertical, FindsideSpacing.xSmall)
         .background(Capsule().fill(Color.secondary.opacity(0.12)))
     }
 }
