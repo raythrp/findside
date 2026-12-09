@@ -359,6 +359,11 @@ pub fn run_with_cancel(
                 progress(Progress::Removed { path });
             }
         }
+        for (path, id) in db.live_files(folder_id)? {
+            if !seen.contains(&path) {
+                db.delete_live_file(id)?;
+            }
+        }
     }
 
     // A retry is not a full folder pass; keep the previous last-indexed time.
@@ -471,6 +476,7 @@ pub fn run_paths(
             if let Some((_, id)) = existing.iter().find(|(known, _)| known == path.as_ref()) {
                 db.delete_file(*id)?;
             }
+            db.delete_live_path(folder_id, path.as_ref())?;
         }
     }
 
@@ -555,21 +561,31 @@ fn process_candidate(
         return Ok(true);
     }
 
-    if !options.force
-        && let Some(state) = &state
-        && state.status == Status::Indexed
-        && state.size == file.size
-        && state.mtime_ns == file.mtime_ns
-        && state.extractor_version == db::extractor_version(file.kind)
-    {
+    let unchanged = !options.force
+        && state.as_ref().is_some_and(|state| {
+            state.status == Status::Indexed
+                && state.size == file.size
+                && state.mtime_ns == file.mtime_ns
+                && state.extractor_version == db::extractor_version(file.kind)
+        });
+
+    if file.kind != Kind::Text && unchanged {
         summary.unchanged += 1;
         return Ok(true);
     }
 
     // Plain text is read live at search time. Indexing only records the
-    // metadata needed for folder counts and freshness checks.
+    // metadata needed for folder counts and freshness checks. The token index
+    // is rebuilt when its size or mtime is stale, so an upgrade backfills it
+    // without touching unchanged media.
     if file.kind == Kind::Text {
-        if file.size == 0 {
+        if unchanged && db.live_file_current(folder_id, &relative, file.size, file.mtime_ns)? {
+            summary.unchanged += 1;
+            return Ok(true);
+        }
+        if unchanged {
+            summary.unchanged += 1;
+        } else if file.size == 0 {
             db.record_status(
                 folder_id,
                 &relative,
@@ -591,6 +607,17 @@ fn process_candidate(
             )?;
             summary.indexed += 1;
         }
+        // Build the optional token index used when a corpus is too large to
+        // walk on every query. No text is stored, only FTS postings.
+        let text = std::fs::read(&file.absolute)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        let name = file
+            .relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&relative);
+        db.record_live_file(folder_id, &relative, name, file.size, file.mtime_ns, &text)?;
         return Ok(true);
     }
 
@@ -708,12 +735,14 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0);
+            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "findside-index-test-{}-{nanos}",
+                "findside-index-test-{}-{nanos}-{serial}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -761,6 +790,9 @@ mod tests {
             0,
             "plain text is searched live, not stored"
         );
+        let (live_files, live_bytes) = db.live_stats().unwrap();
+        assert_eq!(live_files, 2, "persistent text token index is populated");
+        assert!(live_bytes > 0);
 
         let second = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(second.indexed, 0);
@@ -770,6 +802,7 @@ mod tests {
         let third = run(&db, &options, &mut ignore).unwrap();
         assert_eq!(third.removed, 1);
         assert_eq!(db.stats().unwrap().files, 1);
+        assert_eq!(db.live_stats().unwrap().0, 1, "live token row pruned");
 
         // The same reconciliation a filesystem watcher would trigger: a new
         // file appears after the last pass and is picked up incrementally.
@@ -778,6 +811,7 @@ mod tests {
         assert_eq!(fourth.indexed, 1);
         assert_eq!(fourth.unchanged, 1);
         assert_eq!(db.stats().unwrap().files, 2);
+        assert_eq!(db.live_stats().unwrap().0, 2);
     }
 
     #[test]

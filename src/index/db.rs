@@ -43,7 +43,7 @@ fn sibling(db_path: &Path, suffix: &str) -> std::path::PathBuf {
     db_path.with_file_name(format!("{name}-{suffix}"))
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Bump a version when its extractor starts producing different segments.
 /// Existing rows default to 0, so only extractors that actually changed need
@@ -120,6 +120,48 @@ CREATE TABLE IF NOT EXISTS segment_blobs (
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
+    name,
+    text,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS live_files (
+    id        INTEGER PRIMARY KEY,
+    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path      TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime_ns  INTEGER NOT NULL,
+    UNIQUE(folder_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS live_files_folder ON live_files(folder_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS live_fts USING fts5(
+    name,
+    text,
+    content='',
+    contentless_delete=1,
+    tokenize='unicode61 remove_diacritics 2'
+);
+"#;
+
+const LIVE_FTS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS live_files (
+    id        INTEGER PRIMARY KEY,
+    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    path      TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime_ns  INTEGER NOT NULL,
+    UNIQUE(folder_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS live_files_folder ON live_files(folder_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS live_fts USING fts5(
     name,
     text,
     content='',
@@ -303,6 +345,7 @@ impl Db {
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
                 migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
             }
             2 => {
                 migrate_v2_to_v3(&conn)?;
@@ -310,23 +353,31 @@ impl Db {
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
                 migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
             }
             3 => {
                 migrate_v3_to_v4(&conn)?;
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
                 migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
             }
             4 => {
                 migrate_v4_to_v5(&conn)?;
                 migrate_v5_to_v6(&conn)?;
                 migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
             }
             5 => {
                 migrate_v5_to_v6(&conn)?;
                 migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
             }
-            6 => migrate_v6_to_v7(&conn)?,
+            6 => {
+                migrate_v6_to_v7(&conn)?;
+                migrate_v7_to_v8(&conn)?;
+            }
+            7 => migrate_v7_to_v8(&conn)?,
             _ => {}
         }
         // Repair indexes built by an early v6 that left the old `text` column
@@ -386,6 +437,100 @@ impl Db {
         Ok(())
     }
 
+    /// Record one plain-text file's tokens. The text itself is not stored;
+    /// only postings and the stat metadata used to invalidate them.
+    pub fn record_live_file(
+        &self,
+        folder_id: i64,
+        path: &str,
+        name: &str,
+        size: i64,
+        mtime_ns: i64,
+        text: &str,
+    ) -> Result<()> {
+        let _guard = self.write_guard();
+        let tx = self.conn.unchecked_transaction()?;
+        let id = tx.query_row(
+            "INSERT INTO live_files (folder_id, path, name, size, mtime_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(folder_id, path) DO UPDATE SET
+                 name = excluded.name,
+                 size = excluded.size,
+                 mtime_ns = excluded.mtime_ns
+             RETURNING id",
+            params![folder_id, path, name, size, mtime_ns],
+            |row| row.get::<_, i64>(0),
+        )?;
+        tx.execute("DELETE FROM live_fts WHERE rowid = ?1", [id])?;
+        tx.execute(
+            "INSERT INTO live_fts(rowid, name, text) VALUES (?1, ?2, ?3)",
+            params![id, name, text],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_live_path(&self, folder_id: i64, path: &str) -> Result<()> {
+        let _guard = self.write_guard();
+        let tx = self.conn.unchecked_transaction()?;
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM live_files WHERE folder_id = ?1 AND path = ?2",
+                params![folder_id, path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            tx.execute("DELETE FROM live_fts WHERE rowid = ?1", [id])?;
+            tx.execute("DELETE FROM live_files WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn live_file_current(
+        &self,
+        folder_id: i64,
+        path: &str,
+        size: i64,
+        mtime_ns: i64,
+    ) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM live_files
+             WHERE folder_id = ?1 AND path = ?2 AND size = ?3 AND mtime_ns = ?4",
+            params![folder_id, path, size, mtime_ns],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn live_files(&self, folder_id: i64) -> Result<Vec<(String, i64)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, id FROM live_files WHERE folder_id = ?1")?;
+        let rows = statement.query_map([folder_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn delete_live_file(&self, id: i64) -> Result<()> {
+        let _guard = self.write_guard();
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM live_fts WHERE rowid = ?1", [id])?;
+        tx.execute("DELETE FROM live_files WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn live_stats(&self) -> Result<(i64, i64)> {
+        Ok(self.conn.query_row(
+            "SELECT count(*), COALESCE(sum(size), 0) FROM live_files",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     pub fn file_state(&self, folder_id: i64, path: &str) -> Result<Option<FileState>> {
         let state = self
             .conn
@@ -443,6 +588,9 @@ impl Db {
             extractor_version(kind),
         )?;
         delete_file_text(&tx, id)?;
+        if kind == Kind::Text {
+            delete_live_path_sql(&tx, folder_id, path)?;
+        }
         // Keep the filename searchable even when the file produced no text.
         let name = file_name(path);
         tx.execute(
@@ -620,6 +768,13 @@ impl Db {
              )",
             [id],
         )?;
+        tx.execute(
+            "DELETE FROM live_fts WHERE rowid IN (
+                 SELECT l.id FROM live_files l WHERE l.folder_id = ?1
+             )",
+            [id],
+        )?;
+        tx.execute("DELETE FROM live_files WHERE folder_id = ?1", [id])?;
         // Explicit order; ON DELETE CASCADE also covers these.
         tx.execute(
             "DELETE FROM segments WHERE file_id IN (SELECT id FROM files WHERE folder_id = ?1)",
@@ -874,6 +1029,21 @@ fn migrate_v4_to_v5(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn delete_live_path_sql(conn: &Connection, folder_id: i64, path: &str) -> Result<()> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM live_files WHERE folder_id = ?1 AND path = ?2",
+            params![folder_id, path],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        conn.execute("DELETE FROM live_fts WHERE rowid = ?1", [id])?;
+        conn.execute("DELETE FROM live_files WHERE id = ?1", [id])?;
+    }
+    Ok(())
+}
+
 /// Remove a file's old segments, blob, and FTS postings. Contentless FTS5 has
 /// no triggers, so postings must be deleted while the segment ids still exist.
 fn delete_file_text(conn: &Connection, file_id: i64) -> Result<()> {
@@ -1015,6 +1185,15 @@ fn split_patterns(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Add the persistent plain-text token index used for very large corpora.
+fn migrate_v7_to_v8(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(LIVE_FTS_SCHEMA)?;
+    tx.pragma_update(None, "user_version", 8)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -1086,6 +1265,16 @@ mod tests {
             .unwrap()
     }
 
+    fn count_live_matches(db: &Db, query: &str) -> i64 {
+        db.conn
+            .query_row(
+                "SELECT count(*) FROM live_fts WHERE live_fts MATCH ?1",
+                [query],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[test]
     fn migrates_v1_index_and_keeps_names_searchable() {
         let nanos = std::time::SystemTime::now()
@@ -1143,7 +1332,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(db.count_matches("migrated").unwrap(), 1);
         assert_eq!(db.count_matches("evicted").unwrap(), 1);
         assert_eq!(db.stats().unwrap().segments, 1);
@@ -1218,7 +1407,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(db.stats().unwrap().segments, 1);
         assert_eq!(db.count_matches("stored").unwrap(), 0);
         assert_eq!(db.count_matches("pdf").unwrap(), 1);
@@ -1323,7 +1512,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let has_source_location: i64 = db
             .conn
@@ -1494,6 +1683,10 @@ mod tests {
         let b = db.upsert_folder("/tmp/findside-b").unwrap();
         index(&db, a, "a.txt", "apple alpha");
         index(&db, b, "b.txt", "banana beta");
+        db.record_live_file(a, "a.txt", "a.txt", 10, 1, "apple alpha")
+            .unwrap();
+        db.record_live_file(b, "b.txt", "b.txt", 10, 1, "banana beta")
+            .unwrap();
         db.record_status(b, "broken.pdf", Kind::Pdf, 10, 1, Status::Error, Some("x"))
             .unwrap();
 
@@ -1511,6 +1704,9 @@ mod tests {
             1,
             "other folder intact"
         );
+        assert_eq!(count_live_matches(&db, "apple"), 0, "live posting removed");
+        assert_eq!(count_live_matches(&db, "banana"), 1, "live posting intact");
+        assert!(db.live_files(a).unwrap().is_empty());
         assert!(db.folder_files(a).unwrap().is_empty());
         assert_eq!(db.stats().unwrap().folders, 1);
         assert_eq!(db.folders().unwrap()[0].path, "/tmp/findside-b");

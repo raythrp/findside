@@ -15,18 +15,55 @@ use super::query::{Query, TermField};
 use super::{Hit, MatchSource};
 use crate::extract::Kind;
 use crate::index::{Db, Excludes, scan};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use rusqlite::{params_from_iter, types::Value};
 
 pub const DEFAULT_BYTE_BUDGET: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_TIME_BUDGET: Duration = Duration::from_millis(1000);
+pub const AUTO_FILE_THRESHOLD: usize = 20_000;
+pub const AUTO_BYTE_THRESHOLD: u64 = 128 * 1024 * 1024;
 const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_WALK_ENTRIES: usize = 200_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextMode {
+    /// Read plain text from disk on every query.
+    Walk,
+    /// Use the persistent contentless token index.
+    Index,
+    /// Walk small corpora and use the index for large ones.
+    #[default]
+    Auto,
+}
+
+impl TextMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "walk" => Some(Self::Walk),
+            "index" => Some(Self::Index),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Walk => "walk",
+            Self::Index => "index",
+            Self::Auto => "auto",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub exclude_patterns: Vec<String>,
     pub byte_budget: u64,
     pub time_budget: Duration,
+    pub text_mode: TextMode,
+    /// Auto mode switches to the persistent index at these sizes.
+    pub auto_file_threshold: usize,
+    pub auto_byte_threshold: u64,
 }
 
 impl Default for Options {
@@ -35,6 +72,9 @@ impl Default for Options {
             exclude_patterns: Vec::new(),
             byte_budget: DEFAULT_BYTE_BUDGET,
             time_budget: DEFAULT_TIME_BUDGET,
+            text_mode: TextMode::Auto,
+            auto_file_threshold: AUTO_FILE_THRESHOLD,
+            auto_byte_threshold: AUTO_BYTE_THRESHOLD,
         }
     }
 }
@@ -174,6 +214,10 @@ pub fn search(
             hits: Vec::new(),
             report,
         });
+    }
+
+    if use_persistent_index(db, options)? {
+        return search_indexed(db, query, options, cache, cancel);
     }
 
     let roots = db
@@ -343,6 +387,207 @@ pub fn search(
     Ok(Results { hits, report })
 }
 
+fn use_persistent_index(db: &Db, options: &Options) -> Result<bool> {
+    match options.text_mode {
+        TextMode::Walk => Ok(false),
+        TextMode::Index => Ok(true),
+        TextMode::Auto => {
+            let (files, bytes) = db.live_stats()?;
+            Ok(files as usize >= options.auto_file_threshold
+                || bytes.max(0) as u64 >= options.auto_byte_threshold)
+        }
+    }
+}
+
+const INDEXED_HIT_CAP: usize = 2_000;
+
+/// Query the persistent token index. Only the top hits are read from disk to
+/// build snippets; no text is stored in SQLite.
+fn search_indexed(
+    db: &Db,
+    query: &Query,
+    options: &Options,
+    cache: &Cache,
+    cancel: Option<&AtomicBool>,
+) -> Result<Results> {
+    let mut report = Report::default();
+    let match_expr = query
+        .match_expr
+        .as_deref()
+        .context("query has no search terms")?;
+
+    let mut params = vec![
+        Value::Text(match_expr.to_string()),
+        query
+            .name_match_expr
+            .as_ref()
+            .map_or(Value::Null, |expr| Value::Text(expr.clone())),
+    ];
+    let mut filters = Vec::new();
+
+    if let Some(after) = &query.after {
+        params.push(Value::Text(after.clone()));
+        filters.push(format!(
+            "lf.mtime_ns >= CAST(strftime('%s', ?{}) AS INTEGER) * 1000000000",
+            params.len()
+        ));
+    }
+    if let Some(before) = &query.before {
+        params.push(Value::Text(before.clone()));
+        filters.push(format!(
+            "lf.mtime_ns < CAST(strftime('%s', ?{}) AS INTEGER) * 1000000000",
+            params.len()
+        ));
+    }
+    if !query.folders.is_empty() {
+        let parts = query
+            .folders
+            .iter()
+            .map(|folder| {
+                params.push(Value::Text(folder.clone()));
+                format!("instr(d.path, ?{}) > 0", params.len())
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        filters.push(format!("({parts})"));
+    }
+
+    params.push(Value::Integer(INDEXED_HIT_CAP as i64));
+    let limit_param = params.len();
+    let sql = format!(
+        r#"
+SELECT lf.id,
+       lf.path,
+       lf.name,
+       lf.size,
+       lf.mtime_ns,
+       d.path,
+       bm25(live_fts, 12.0, 1.0) AS score,
+       CASE WHEN ?2 IS NULL THEN 0
+            ELSE EXISTS(
+                SELECT 1 FROM live_fts name_fts
+                WHERE name_fts.rowid = lf.id
+                  AND name_fts.live_fts MATCH ?2
+            )
+       END AS name_match
+FROM live_fts
+JOIN live_files lf ON lf.id = live_fts.rowid
+JOIN folders d ON d.id = lf.folder_id
+WHERE live_fts MATCH ?1
+  {filters}
+ORDER BY name_match DESC, score
+LIMIT ?{limit_param}
+"#,
+        filters = filters
+            .iter()
+            .map(|filter| format!("AND {filter}"))
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+
+    let mut statement = db
+        .conn()
+        .prepare(&sql)
+        .context("could not prepare plain-text index query")?;
+    let rows = statement.query_map(params_from_iter(params.iter()), |row| {
+        Ok((
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, f64>(6)?,
+            row.get::<_, i64>(7)? != 0,
+        ))
+    })?;
+
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut budget_exhausted = false;
+    for row in rows {
+        if cancelled(cancel) {
+            bail!("search cancelled");
+        }
+        let (relative, name, size, mtime_ns, folder, score, sql_name_match) = row?;
+        let absolute = Path::new(&folder).join(&relative);
+        if !seen.insert(absolute.clone()) {
+            continue;
+        }
+
+        let text = if budget_exhausted {
+            Arc::from("")
+        } else if options.byte_budget.saturating_sub(report.scanned_bytes) < size.max(0) as u64 {
+            budget_exhausted = true;
+            report
+                .add_note("Plain-text snippet budget exhausted; showing matches without snippets.");
+            Arc::from("")
+        } else {
+            match cache.get(&absolute, size, mtime_ns) {
+                Some(text) => text,
+                None => match std::fs::read(&absolute) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        report.scanned_bytes += text.len() as u64;
+                        cache
+                            .insert(&absolute, size, mtime_ns, &text)
+                            .unwrap_or_else(|| Arc::from(text))
+                    }
+                    Err(err) => {
+                        report.add_note(format!(
+                            "Could not read {}: {}",
+                            absolute.display(),
+                            scan::describe_io_error(&err)
+                        ));
+                        Arc::from("")
+                    }
+                },
+            }
+        };
+
+        let found = analyze(&text, &name, query);
+        let (matched, name_highlight, snippet, content_match) = match found {
+            Some(found) => (
+                found.matched,
+                highlight_name(&name, &found.name_ranges),
+                snippet(&text, &found.content_ranges),
+                !found.content_ranges.is_empty(),
+            ),
+            None => {
+                let matched = if sql_name_match {
+                    MatchSource::Name
+                } else {
+                    MatchSource::Content
+                };
+                (matched, name.clone(), None, !sql_name_match)
+            }
+        };
+        let _ = content_match;
+        hits.push(Hit {
+            path: absolute,
+            name,
+            kind: Kind::Text,
+            modified: modified_from_ns(mtime_ns),
+            start: None,
+            source: None,
+            source_location: None,
+            snippet,
+            name_highlight,
+            matched,
+            score,
+        });
+    }
+
+    report.candidates = hits.len();
+    hits.sort_by(|a, b| {
+        b.matched
+            .eq(&MatchSource::Name)
+            .cmp(&a.matched.eq(&MatchSource::Name))
+            .then_with(|| a.score.total_cmp(&b.score))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(Results { hits, report })
+}
+
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
 }
@@ -410,8 +655,12 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0);
-            let path = std::env::temp_dir()
-                .join(format!("findside-live-test-{}-{nanos}", std::process::id()));
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "findside-live-test-{}-{nanos}-{serial}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -574,6 +823,120 @@ mod tests {
         assert_eq!(results.hits.len(), 1);
         assert!(results.hits[0].snippet.is_none());
         assert_eq!(results.report.scanned_bytes, 0);
+    }
+
+    fn record_live(db: &Db, folder: i64, dir: &TempDir, name: &str, text: &str) {
+        let path = dir.0.join(name);
+        fs::write(&path, text).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let mtime_ns = metadata
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i64;
+        db.record_live_file(folder, name, name, metadata.len() as i64, mtime_ns, text)
+            .unwrap();
+    }
+
+    fn search_with_mode(db: &Db, input: &str, mode: TextMode) -> Results {
+        let cache = Cache::default();
+        let options = Options {
+            text_mode: mode,
+            ..Options::default()
+        };
+        super::search(db, &query(input), &options, &cache, None).unwrap()
+    }
+
+    #[test]
+    fn indexed_mode_finds_tokens_and_reads_snippets_from_disk() {
+        let dir = TempDir::new();
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder(dir.0.to_str().unwrap()).unwrap();
+        record_live(
+            &db,
+            folder,
+            &dir,
+            "notes.txt",
+            "the persistent invoice index",
+        );
+
+        let results = search_with_mode(&db, "invoice", TextMode::Index);
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].name, "notes.txt");
+        assert!(
+            results.hits[0]
+                .snippet
+                .as_deref()
+                .map(super::super::render_highlight)
+                .is_some_and(|snippet| snippet.contains("[invoice]"))
+        );
+    }
+
+    #[test]
+    fn indexed_mode_updates_when_postings_are_removed() {
+        let dir = TempDir::new();
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder(dir.0.to_str().unwrap()).unwrap();
+        record_live(&db, folder, &dir, "notes.txt", "needle");
+
+        assert_eq!(
+            search_with_mode(&db, "needle", TextMode::Index).hits.len(),
+            1
+        );
+        db.delete_live_path(folder, "notes.txt").unwrap();
+        assert!(
+            search_with_mode(&db, "needle", TextMode::Index)
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn auto_mode_walks_small_corpora_and_uses_a_large_index() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("disk.txt"), "ondisk token").unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder(dir.0.to_str().unwrap()).unwrap();
+        // The posting only exists in the persistent index, so a walk cannot
+        // find it. This distinguishes the selected mode.
+        record_live(&db, folder, &dir, "notes.txt", "postings token");
+        // Make the on-disk copy disagree with the postings so the two modes
+        // cannot accidentally return the same hit.
+        fs::write(dir.0.join("notes.txt"), "unrelated").unwrap();
+
+        let walk_options = Options {
+            text_mode: TextMode::Auto,
+            auto_file_threshold: 100,
+            ..Options::default()
+        };
+        let cache = Cache::default();
+        assert!(
+            super::search(&db, &query("postings"), &walk_options, &cache, None)
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            super::search(&db, &query("ondisk"), &walk_options, &cache, None)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+
+        let index_options = Options {
+            text_mode: TextMode::Auto,
+            auto_file_threshold: 1,
+            ..Options::default()
+        };
+        assert_eq!(
+            super::search(&db, &query("postings"), &index_options, &cache, None)
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
     }
 
     #[test]

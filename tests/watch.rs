@@ -19,8 +19,10 @@ fn unique_path(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "findside-watch-{label}-{}-{nanos}",
+        "findside-watch-{label}-{}-{nanos}-{serial}",
         std::process::id()
     ))
 }

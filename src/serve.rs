@@ -576,7 +576,11 @@ fn do_search(
                 .collect()
         })
         .unwrap_or_default();
-    let options = search::live::Options::new(exclude_patterns);
+    let mut options = search::live::Options::new(exclude_patterns);
+    if let Some(mode) = params.get("textMode").and_then(Value::as_str) {
+        options.text_mode = search::live::TextMode::parse(mode)
+            .ok_or_else(|| anyhow::anyhow!("unknown text mode: {mode}"))?;
+    }
     let search_results = search::run(&db, &parsed, limit, &options, cache, cancel)?;
     let hits = &search_results.hits;
 
@@ -607,6 +611,7 @@ fn do_search(
         "live_text_note": search_results.live.note,
         "live_text_scanned_bytes": search_results.live.scanned_bytes,
         "live_text_candidates": search_results.live.candidates,
+        "text_mode": options.text_mode.as_str(),
         "results": results,
     }))
 }

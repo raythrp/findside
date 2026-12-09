@@ -151,6 +151,9 @@ enum Command {
         /// Exclude paths matching a glob (repeatable). Merged with `.findsideignore`.
         #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
+        /// Plain-text search mode: auto, walk, or index.
+        #[arg(long, default_value = "auto", value_name = "MODE")]
+        text_index: String,
     },
 }
 
@@ -329,6 +332,7 @@ fn run() -> Result<()> {
             reveal,
             prefix_last,
             exclude,
+            text_index,
         } => run_search(
             &db_path,
             &query,
@@ -338,6 +342,7 @@ fn run() -> Result<()> {
             reveal,
             prefix_last,
             &exclude,
+            &text_index,
         )?,
     }
 
@@ -387,6 +392,7 @@ fn run_search(
     reveal: bool,
     prefix_last: bool,
     exclude: &[String],
+    text_index: &str,
 ) -> Result<()> {
     if !db_path.exists() {
         bail!(
@@ -402,7 +408,9 @@ fn run_search(
         search::query::parse(query)?
     };
     let started = Instant::now();
-    let options = search::live::Options::new(exclude.to_vec());
+    let mut options = search::live::Options::new(exclude.to_vec());
+    options.text_mode = search::live::TextMode::parse(text_index)
+        .with_context(|| format!("unknown text index mode: {text_index}"))?;
     let cache = search::live::Cache::default();
     let results = search::run(&db, &parsed, limit, &options, &cache, None)?;
     let hits = results.hits;
