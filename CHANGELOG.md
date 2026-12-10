@@ -21,6 +21,8 @@ who explicitly trust the sender.
 - App/version/build/commit + hardware + macOS diagnostic information.
 - Trusted testing package script `scripts/package-trusted-beta.sh`
   (`make package-trusted-beta`), version + build + commit injection.
+- Public GitHub pre-release distribution: versioned, unnotarized macOS arm64
+  ZIP + SHA-256 checksum, with download + first-launch approval steps.
 - Per-folder `.findsideignore`, app exclusions, safe folder removal + reset.
 
 ### Changed

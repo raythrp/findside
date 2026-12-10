@@ -1,9 +1,10 @@
-# Trusted tester guide
+# Trusted beta guide
 
-Findside trusted testing is for **small groups who trust the sender + build**. It
-is **not** a public download release. **Notarization, paid Developer ID,
-automatic updates, telemetry, and external-tester support are intentionally
-omitted.**
+Findside is distributed as a **public pre-release on GitHub** for testers who
+understand that it is **unnotarized** and not an App Store release.
+**Notarization, paid Developer ID, automatic updates, telemetry, and
+external-tester support are intentionally omitted.** Only run a build you trust
+or built yourself.
 
 ## Scope
 
@@ -27,6 +28,16 @@ Known limitations:
   possible. Nothing is silently guaranteed.
 - No rendered + accessibility verification is claimed unless separately tested.
 - No CJK + multi-language testing unless separately tested.
+
+## Get a build
+
+Download the latest macOS arm64 ZIP from
+[GitHub Releases](https://github.com/raythrp/findside/releases). Each release
+includes a `.sha256` checksum; verify it before opening:
+
+```sh
+shasum -a 256 -c Findside-0.1.0-1-trusted-macos-arm64.zip.sha256
+```
 
 ## Build + package a trusted test
 
@@ -65,21 +76,21 @@ unzip -q Findside-*.zip -d /tmp/findside-beta-check
 
 No `sudo` is needed. Source documents are not included in the package.
 
-## Install on a tester Mac
+## Install on a Mac
 
-1. Create `~/Applications`, if needed.
-2. Unzip `Findside.zip`.
-3. Move `Findside.app` to `~/Applications/Findside.app`.
-4. Open Findside.
-5. If macOS blocks an **unnotarized** app:
-   - **System Settings → Privacy & Security → Open Anyway**, if shown; or
+1. Unzip the release ZIP.
+2. Move `Findside.app` to `Applications` or `~/Applications`.
+3. Open Findside.
+4. If macOS blocks the **unnotarized** app:
+   - **System Settings → Privacy & Security → Security → Open Anyway**, if shown; or
    - For a trusted + verified build, run:
      ```sh
-     xattr -dr com.apple.quarantine "$HOME/Applications/Findside.app"
-     open "$HOME/Applications/Findside.app"
+     xattr -dr com.apple.quarantine "/Applications/Findside.app"
+     open "/Applications/Findside.app"
      ```
-   - Exact prompts vary by macOS version. Do not bypass Gatekeeper for an
-     unknown or publicly downloaded app.
+   - Use `$HOME/Applications/Findside.app` if the app is in `~/Applications`.
+   - Exact prompts vary by macOS version. Do not bypass Gatekeeper for an app
+     from an unknown source.
 
 A tester who would rather avoid any Gatekeeper workaround can build locally:
 

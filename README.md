@@ -43,9 +43,12 @@ You do not need to be technical to use the app. The command line is there when y
 
 ### Install a trusted test build
 
-Findside is currently a small **trusted beta**, not a public App Store release. There is no public
-download yet; use the build you were given, or build it yourself. Because the beta is **not
-notarized**, macOS may block the first launch until you approve it.
+Findside is currently a **public trusted beta**, distributed as a pre-release on GitHub — not
+through the App Store. Because the beta is **not notarized**, macOS may block the first launch
+until you approve it.
+
+Download the latest macOS arm64 build from
+[GitHub Releases](https://github.com/raythrp/findside/releases), then:
 
 1. Unzip the build.
 2. Move `Findside.app` to your Applications folder (or `~/Applications` if you prefer not to use the
@@ -82,8 +85,9 @@ Indexing time depends on how much you selected. Text files are quick; scans, OCR
 recordings take longer. After the first pass, unchanged files are skipped, so later runs are much
 faster.
 
-If you received a build, you do not need Xcode, Rust, or any developer tools. The full tester
-checklist is in [docs/trusted-beta.md](docs/trusted-beta.md).
+You do not need Xcode, Rust, or any developer tools to use a released build. Release assets
+include a SHA-256 checksum. The full tester checklist is in
+[docs/trusted-beta.md](docs/trusted-beta.md).
 
 ### Build from source (optional)
 
