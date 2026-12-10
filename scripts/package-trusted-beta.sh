@@ -22,7 +22,9 @@ fi
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT"
-ditto -c -k --keepParent "$ROOT/dist/Findside.app" "$OUT"
+# Keep the ZIP portable: avoid AppleDouble/xattr entries that command-line
+# `unzip` turns into `._*` files, which make the sealed app fail verification.
+ditto -c -k --keepParent --norsrc --noextattr "$ROOT/dist/Findside.app" "$OUT"
 codesign --verify --deep --strict "$ROOT/dist/Findside.app"
 
 echo "package: $OUT"

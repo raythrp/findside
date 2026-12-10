@@ -23,6 +23,8 @@ who explicitly trust the sender.
   (`make package-trusted-beta`), version + build + commit injection.
 - Public GitHub pre-release distribution: versioned, unnotarized macOS arm64
   ZIP + SHA-256 checksum, with download + first-launch approval steps.
+- Trusted beta ZIP excludes xattr/AppleDouble entries, so a command-line
+  `unzip` preserves the sealed app signature for verification.
 - Per-folder `.findsideignore`, app exclusions, safe folder removal + reset.
 
 ### Changed
