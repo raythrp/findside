@@ -69,11 +69,24 @@ public actor PersistentEngine {
         let readingHandle = outputPipe.fileHandleForReading
         readingHandle.readabilityHandler = { handle in pump.push(handle.availableData) }
 
-        // Drain stderr so a chatty engine can never block on a full pipe.
+        // Drain stderr so a chatty engine can never block on a full pipe,
+        // retaining a bounded local diagnostic tail for user-reviewed reports.
         let errorHandle = errorPipe.fileHandleForReading
-        Task.detached { _ = errorHandle.readDataToEndOfFile() }
+        errorHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            DiagnosticLog.shared.append(String(decoding: data, as: UTF8.self))
+        }
 
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            DiagnosticLog.shared.appendLine("Could not launch findside-engine: \(error.localizedDescription)")
+            throw error
+        }
 
         Task { [weak self] in
             var iterator = stream.makeAsyncIterator()

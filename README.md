@@ -139,7 +139,12 @@ make hooks   # one-time: install the pre-push guard for main
 make check   # fmt + clippy + Rust tests + Swift tests
 make build   # release CLI binary
 make gui     # release SwiftUI app, without bundling
+make bundle  # native app + strict ad-hoc/stable codesigning
 ```
+
+For small trusted testers, see [docs/trusted-beta.md](docs/trusted-beta.md).
+`make package-trusted-beta` builds a versioned, unnotarized ZIP; no paid release
+services are required. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Usage
 

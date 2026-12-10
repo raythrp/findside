@@ -126,6 +126,7 @@ struct DocumentPageState: Identifiable {
 /// The single modal sheet presented by the main window.
 enum FindsideSheet: Identifiable {
     case problems
+    case reportProblem
     case pdf(DocumentPageState)
     case player(PlayerState)
     case indexing
@@ -133,6 +134,7 @@ enum FindsideSheet: Identifiable {
     var id: String {
         switch self {
         case .problems: "problems"
+        case .reportProblem: "report-problem"
         case .pdf(let document): "pdf-\(document.id.uuidString)"
         case .player(let player): "player-\(player.url.absoluteString)"
         case .indexing: "indexing"

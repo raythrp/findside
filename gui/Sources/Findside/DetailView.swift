@@ -29,6 +29,8 @@ struct DetailView: View {
                 switch sheet {
                 case .problems:
                     ProblemsSheet(model: model)
+                case .reportProblem:
+                    ReportProblemSheet(model: model)
                 case .pdf(let page):
                     PDFPageSheet(document: page)
                 case .player(let player):

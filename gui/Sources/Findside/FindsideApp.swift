@@ -90,6 +90,12 @@ struct FindsideApp: App {
                         systemImage: "exclamationmark.triangle"
                     )
                 }
+
+                Button {
+                    model.activeSheet = .reportProblem
+                } label: {
+                    Label("Report Problem…", systemImage: "exclamationmark.bubble")
+                }
             }
         }
 

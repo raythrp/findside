@@ -41,6 +41,15 @@ cp "$ROOT/resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 
+# Release identity for trusted-beta + crash + diagnostic reports.
+VERSION="${FINDSIDE_VERSION:-0.1.0}"
+BUILD="${FINDSIDE_BUILD:-1}"
+COMMIT="${FINDSIDE_COMMIT:-$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)}"
+PLIST="$APP/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
+plutil -replace CFBundleVersion -string "$BUILD" "$PLIST"
+plutil -replace FindsideCommit -string "$COMMIT" "$PLIST"
+
 # Ad-hoc by default. A stable CODESIGN_IDENTITY keeps TCC grants across rebuilds.
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/findside"
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/findside-engine"

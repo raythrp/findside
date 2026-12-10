@@ -1,4 +1,4 @@
-.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug fixtures test-samples gui gui-test
+.PHONY: check fmt clippy test build clean hooks tcc-reset bundle bundle-debug package-trusted-beta fixtures test-samples gui gui-test
 
 check: fmt clippy test gui-test
 
@@ -35,6 +35,9 @@ bundle:
 
 bundle-debug:
 	PROFILE=debug scripts/bundle.sh
+
+package-trusted-beta:
+	scripts/package-trusted-beta.sh
 
 fixtures:
 	scripts/gen-fixtures.sh
