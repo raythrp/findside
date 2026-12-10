@@ -24,6 +24,10 @@ who explicitly trust the sender.
 - Per-folder `.findsideignore`, app exclusions, safe folder removal + reset.
 
 ### Changed
+- README rewritten around user outcomes and plain-language setup, including
+  first-launch approval for the unnotarized beta, with the command-line,
+  search-syntax, and architecture reference grouped for power users and
+  developers.
 - In-app engine process renamed `findside-engine`.
 - macOS app icon safe area corrected.
 - Filter bar pinned; Quick Look repeated trigger + focus handling corrected.
