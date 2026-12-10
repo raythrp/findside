@@ -36,7 +36,7 @@ Download the latest macOS arm64 ZIP from
 includes a `.sha256` checksum; verify it before opening:
 
 ```sh
-shasum -a 256 -c Findside-0.1.0-1-trusted-macos-arm64.zip.sha256
+shasum -a 256 -c Findside-*-trusted-macos-arm64.zip.sha256
 ```
 
 ## Build + package a trusted test

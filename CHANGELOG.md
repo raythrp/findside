@@ -28,6 +28,8 @@ who explicitly trust the sender.
 - Per-folder `.findsideignore`, app exclusions, safe folder removal + reset.
 
 ### Changed
+- Removed the redundant **Index Folder…** button from the sidebar; folder
+  indexing remains available from the File menu and the empty-state action.
 - README rewritten around user outcomes and plain-language setup, including
   first-launch approval for the unnotarized beta, with the command-line,
   search-syntax, and architecture reference grouped for power users and
