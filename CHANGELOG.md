@@ -7,6 +7,13 @@ who explicitly trust the sender.
 ## Unreleased
 
 ### Added
+- Mixed-content PDF pages now render + run on-device Vision OCR; native text is
+  retained + deduplicated OCR-only lines appended per `page N`. Image-only PDF
+  pages + output caps unchanged. `PDF_EXTRACTOR_VERSION` bumped for reindex.
+- Partial PDF extraction retains native + recovered + other-page output, marks
+  whole file `error`, records page/stage/cause in `Problems`, never returns
+  native + `[]` as complete. `record_error_with_retained`; `Probe` reports
+  `partial_reason`. No per-page schema + no silently omitted matches.
 - Native responsive result inspector, richer source/evidence display, search
   suggestions, expanded partial-scan retry, result paging, filters + scope.
 - `Report Problem…`, local diagnostic log, reviewed + redacted problem-report

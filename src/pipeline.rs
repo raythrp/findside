@@ -64,6 +64,8 @@ pub struct Segment {
 pub struct Extraction {
     pub segments: Vec<Segment>,
     pub detail: Detail,
+    /// Whole-file incomplete reason. Native + recovered segments are retained.
+    pub partial_reason: Option<String>,
 }
 
 pub enum Detail {
@@ -154,10 +156,12 @@ pub fn extract_with_progress(
                 Some("csv") => Ok(Extraction {
                     segments: delimited_segments(&text, ','),
                     detail: Detail::Plain,
+                    partial_reason: None,
                 }),
                 Some("tsv") => Ok(Extraction {
                     segments: delimited_segments(&text, '\t'),
                     detail: Detail::Plain,
+                    partial_reason: None,
                 }),
                 _ => Ok(plain(text, Detail::Plain)),
             }
@@ -165,6 +169,20 @@ pub fn extract_with_progress(
         Kind::Pdf => {
             let pages = macos::pdf::extract(path)?;
             let count = pages.len();
+            let incomplete = pages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, page)| {
+                    page.partial_reason
+                        .as_ref()
+                        .map(|reason| format!("page {}: {reason}", index + 1))
+                })
+                .collect::<Vec<_>>();
+            let partial_reason = if incomplete.is_empty() {
+                None
+            } else {
+                Some(incomplete.join("\n"))
+            };
             let segments = pages
                 .into_iter()
                 .enumerate()
@@ -179,6 +197,7 @@ pub fn extract_with_progress(
             Ok(Extraction {
                 segments,
                 detail: Detail::Pdf { pages: count },
+                partial_reason,
             })
         }
         Kind::WordProcessing => extract_word_processing(path, subprogress),
@@ -196,6 +215,7 @@ pub fn extract_with_progress(
             Ok(Extraction {
                 segments,
                 detail: Detail::Plain,
+                partial_reason: None,
             })
         }
         Kind::Presentation => {
@@ -212,6 +232,7 @@ pub fn extract_with_progress(
             Ok(Extraction {
                 segments,
                 detail: Detail::Plain,
+                partial_reason: None,
             })
         }
         Kind::Image => {
@@ -238,6 +259,7 @@ pub fn extract_with_progress(
                     lines: count,
                     mean_confidence,
                 },
+                partial_reason: None,
             })
         }
         Kind::Audio => {
@@ -395,6 +417,7 @@ fn extract_video(path: &Path, options: &Options) -> Result<Extraction> {
         return Ok(Extraction {
             segments,
             detail: Detail::Media,
+            partial_reason: None,
         });
     }
 
@@ -408,6 +431,7 @@ fn extract_video(path: &Path, options: &Options) -> Result<Extraction> {
     Ok(Extraction {
         segments,
         detail: Detail::Media,
+        partial_reason: None,
     })
 }
 
@@ -447,6 +471,7 @@ fn media(segments: Vec<macos::audio::Segment>, source: Source) -> Extraction {
             })
             .collect(),
         detail: Detail::Media,
+        partial_reason: None,
     }
 }
 
@@ -466,6 +491,7 @@ fn extract_word_processing(
         Ok(Extraction {
             segments: document_segments_approximate_pages(text),
             detail: Detail::Plain,
+            partial_reason: None,
         })
     }
 }
@@ -523,6 +549,7 @@ fn extract_docx_native(
     Ok(Extraction {
         segments,
         detail: Detail::Plain,
+        partial_reason: None,
     })
 }
 
@@ -630,6 +657,7 @@ fn plain(text: String, detail: Detail) -> Extraction {
             text,
         }],
         detail,
+        partial_reason: None,
     }
 }
 

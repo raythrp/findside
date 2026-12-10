@@ -672,6 +672,25 @@ fn process_candidate(
     }
 
     match extraction_result {
+        Ok(extraction) if extraction.partial_reason.is_some() => {
+            let message = extraction.partial_reason.clone().unwrap_or_default();
+            summary.segments += extraction.segments.len();
+            summary.chars += extraction.char_count();
+            progress(Progress::Error {
+                path: relative.clone(),
+                message: message.clone(),
+            });
+            db.record_error_with_retained(
+                folder_id,
+                &relative,
+                file.kind,
+                file.size,
+                file.mtime_ns,
+                &extraction.segments,
+                Some(&message),
+            )?;
+            summary.errors += 1;
+        }
         Ok(extraction) if !extraction.is_empty() => {
             summary.segments += extraction.segments.len();
             summary.chars += extraction.char_count();

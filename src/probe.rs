@@ -26,6 +26,11 @@ pub fn run(path: &Path, allow_network: bool) -> Result<()> {
         },
     )?;
 
+    if let Some(reason) = &extraction.partial_reason {
+        println!("partial: true");
+        println!("partial_reason:\n{reason}");
+    }
+
     match &extraction.detail {
         Detail::Pdf { pages } => {
             println!("pages: {pages}");

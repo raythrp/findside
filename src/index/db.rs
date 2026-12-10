@@ -50,7 +50,7 @@ const SCHEMA_VERSION: i64 = 8;
 /// their version raised. Unchanged media is then re-extracted without forcing
 /// a full document pass.
 const TEXT_EXTRACTOR_VERSION: i64 = 2;
-const PDF_EXTRACTOR_VERSION: i64 = 2;
+const PDF_EXTRACTOR_VERSION: i64 = 3;
 const WORD_EXTRACTOR_VERSION: i64 = 2;
 const SHEET_EXTRACTOR_VERSION: i64 = 1;
 const SLIDES_EXTRACTOR_VERSION: i64 = 1;
@@ -603,6 +603,85 @@ impl Db {
             "INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, '')",
             params![segment_id, name],
         )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Record recoverable output for an incomplete extraction. Native + any
+    /// recovered segments remain searchable; whole-file status is `error` with
+    /// an explicit reason, never a silently complete result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_error_with_retained(
+        &self,
+        folder_id: i64,
+        path: &str,
+        kind: Kind,
+        size: i64,
+        mtime_ns: i64,
+        segments: &[Segment],
+        reason: Option<&str>,
+    ) -> Result<i64> {
+        let _guard = self.write_guard();
+        let tx = self.conn.unchecked_transaction()?;
+        let id = upsert_file(
+            &tx,
+            folder_id,
+            path,
+            kind,
+            size,
+            mtime_ns,
+            Status::Error,
+            reason,
+            None,
+            extractor_version(kind),
+        )?;
+        delete_file_text(&tx, id)?;
+        if !segments.is_empty() {
+            let texts = segments
+                .iter()
+                .map(|segment| segment.text.clone())
+                .collect::<Vec<_>>();
+            let encoded = super::blob::encode(&texts)?;
+            tx.execute(
+                "INSERT INTO segment_blobs (file_id, codec, raw_bytes, data)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, encoded.codec, encoded.raw_bytes, encoded.data],
+            )?;
+
+            let name = file_name(path);
+            let mut insert = tx.prepare(
+                "INSERT INTO segments
+                     (file_id, seq, start, source, source_location, name, text_start, text_len)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut postings =
+                tx.prepare("INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, ?3)")?;
+            for (seq, (segment, (start, len))) in segments.iter().zip(&encoded.ranges).enumerate() {
+                insert.execute(params![
+                    id,
+                    seq as i64,
+                    segment.start,
+                    segment.source.map(|source| source.as_str()).unwrap_or(""),
+                    segment.source_location.as_deref().unwrap_or(""),
+                    name,
+                    start,
+                    len
+                ])?;
+                postings.execute(params![tx.last_insert_rowid(), name, segment.text])?;
+            }
+        } else {
+            let name = file_name(path);
+            tx.execute(
+                "INSERT INTO segments (file_id, seq, start, source, name, text_start, text_len)
+                 VALUES (?1, -1, NULL, '', ?2, NULL, NULL)",
+                params![id, name],
+            )?;
+            let segment_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO segments_fts(rowid, name, text) VALUES (?1, ?2, '')",
+                params![segment_id, name],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -1547,6 +1626,35 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn error_with_retained_keeps_searchable_output_and_reason() {
+        let db = Db::open_in_memory().unwrap();
+        let folder = db.upsert_folder("/tmp/example").unwrap();
+        db.record_error_with_retained(
+            folder,
+            "mixed.pdf",
+            Kind::Pdf,
+            10,
+            1,
+            &[segment("native retained"), segment("OCR recovered")],
+            Some("page 2: OCR failed; native + recovered output retained"),
+        )
+        .unwrap();
+
+        assert_eq!(db.count_matches("retained").unwrap(), 1);
+        assert_eq!(db.count_matches("recovered").unwrap(), 1);
+        let (status, reason): (String, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT status, skip_reason FROM files WHERE folder_id = ?1 AND path = ?2",
+                params![folder, "mixed.pdf"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        assert!(reason.unwrap().contains("page 2: OCR failed"));
     }
 
     #[test]

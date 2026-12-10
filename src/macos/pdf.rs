@@ -10,9 +10,13 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSString, NSURL};
 use objc2_pdf_kit::{PDFDisplayBox, PDFDocument, PDFPage};
+use unicode_normalization::UnicodeNormalization;
 
 pub struct Page {
     pub text: String,
+    /// Supplemental OCR failed; any native + recovered output is retained,
+    /// but this page/file must not be reported as complete.
+    pub partial_reason: Option<String>,
 }
 
 pub fn extract(path: &Path) -> Result<Vec<Page>> {
@@ -32,12 +36,15 @@ pub fn extract(path: &Path) -> Result<Vec<Page>> {
         let mut pages = Vec::with_capacity(count);
 
         for index in 0..count {
+            let page_number = index + 1;
             // SAFETY: index is within pageCount.
             let Some(page) = (unsafe { document.pageAtIndex(index) }) else {
-                // Keep native numbering intact if PDFKit cannot vend a page.
-                // Pipeline skips empty pages, but cannot skip a missing number.
                 pages.push(Page {
                     text: String::new(),
+                    partial_reason: Some(
+                        "PDFKit could not vend this page; native + image content not checked"
+                            .to_string(),
+                    ),
                 });
                 continue;
             };
@@ -45,27 +52,144 @@ pub fn extract(path: &Path) -> Result<Vec<Page>> {
                 .map(|text| text.to_string())
                 .unwrap_or_default();
 
-            // Scanned pages have no PDFKit text layer. Render only those
-            // pages and reuse Findside's on-device Vision OCR fallback.
-            if text.trim().is_empty() {
-                let image = render_page_image(&page)
-                    .with_context(|| format!("could not render PDF page {}", index + 1))?;
-                if let Some(image) = image {
-                    let lines = crate::macos::ocr::recognize_image(&image)
-                        .with_context(|| format!("could not OCR PDF page {}", index + 1))?;
-                    text = lines
-                        .into_iter()
-                        .map(|line| line.text)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+            // Render + OCR every page. On image-only pages OCR replaces empty
+            // native text; on mixed pages missing OCR-only lines are appended.
+            let native_was_empty = text.trim().is_empty();
+            let rendered = match render_page_image(&page)
+                .with_context(|| format!("could not render PDF page {page_number}"))
+            {
+                Ok(Some(image)) => Ok(image),
+                Ok(None) => Err(format!(
+                    "could not render PDF page {page_number}: invalid bounds"
+                )),
+                Err(err) => Err(format!("could not render PDF page {page_number}: {err:#}")),
+            };
+
+            let mut partial_reason = None;
+            match rendered {
+                Ok(image) => match crate::macos::ocr::recognize_image(&image)
+                    .with_context(|| format!("could not OCR PDF page {page_number}"))
+                {
+                    Ok(lines) => {
+                        let ocr_lines = lines.into_iter().map(|line| line.text).collect::<Vec<_>>();
+                        if native_was_empty {
+                            text = ocr_lines.join("\n");
+                        } else {
+                            text = append_missing_ocr(&text, ocr_lines);
+                        }
+                    }
+                    Err(err) => {
+                        partial_reason = Some(format!("rendering succeeded; OCR failed: {err:#}"));
+                    }
+                },
+                Err(message) => {
+                    partial_reason = Some(message);
                 }
             }
 
-            pages.push(Page { text });
+            pages.push(Page {
+                text,
+                partial_reason,
+            });
         }
 
         Ok(pages)
     })
+}
+
+/// Append OCR-only lines after existing native text. Native output is never
+/// replaced; ordering within appended lines follows Vision. Conservative
+/// duplicate filtering checks exact, normalized, wrapped + one-edit duplicates.
+fn append_missing_ocr(native: &str, ocr_lines: Vec<String>) -> String {
+    let native_keys = native
+        .lines()
+        .map(ocr_key)
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    let native_compact = ocr_key(native);
+    let mut appended = Vec::new();
+    let mut appended_keys: Vec<String> = Vec::new();
+
+    for raw in ocr_lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key = ocr_key(line);
+        if key.is_empty() {
+            continue;
+        }
+        if native_keys
+            .iter()
+            .any(|native_key| key_duplicate(&key, native_key))
+            || native_compact.contains(&key)
+            || appended_keys
+                .iter()
+                .any(|seen_key| key_duplicate(&key, seen_key))
+        {
+            continue;
+        }
+        appended_keys.push(key);
+        appended.push(line.to_string());
+    }
+
+    if appended.is_empty() {
+        return native.to_string();
+    }
+    let separator = if native.ends_with('\n') || native.ends_with('\r') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{native}{separator}{}", appended.join("\n"))
+}
+
+fn key_duplicate(left: &str, right: &str) -> bool {
+    left == right
+        || (left.len() >= 8 && right.len() >= 8 && levenshtein_distance_at_most_one(left, right))
+}
+
+fn levenshtein_distance_at_most_one(left: &str, right: &str) -> bool {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    if left.len().abs_diff(right.len()) > 1 {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+
+    let mut edits = 0;
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        if left[i] == right[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        edits += 1;
+        if edits > 1 {
+            return false;
+        }
+        match left.len().cmp(&right.len()) {
+            std::cmp::Ordering::Greater => i += 1,
+            std::cmp::Ordering::Less => j += 1,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    edits += usize::from(i < left.len() || j < right.len());
+    edits <= 1
+}
+
+fn ocr_key(value: &str) -> String {
+    value
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .filter(|character| character.is_alphanumeric())
+        .collect()
 }
 
 const PDF_OCR_DPI: f64 = 200.0;
@@ -159,5 +283,34 @@ mod tests {
             text.contains("Findside scanned PDF test needle"),
             "scanned page OCR output: {text:?}"
         );
+    }
+
+    #[test]
+    fn append_missing_ocr_preserves_native_and_adds_only_new_lines() {
+        let native = "Sabtu, 8 November 2025\nNative body";
+        let ocr = vec![
+            "Sabtu, 8 November 2025".to_string(),
+            "sabtu, & november 2025".to_string(),
+            "Native body".to_string(),
+            "Sekretariat: Sebelah Kantin PPBS".to_string(),
+            "Sekretariat: Sebelah Kantin PPBS".to_string(),
+            "Sekretariat: Sebelah Kantin PPBS!".to_string(),
+            "   ".to_string(),
+        ];
+        let output = append_missing_ocr(native, ocr);
+        assert!(output.starts_with(native));
+        assert_eq!(output.matches("Sekretariat:").count(), 1);
+        assert!(output.contains("Sekretariat: Sebelah Kantin PPBS"));
+        assert!(!output.to_lowercase().contains("& november"));
+    }
+
+    #[test]
+    fn append_missing_ocr_handles_punctuation_case_and_line_wraps() {
+        let native = "Some native header\nAnother native line";
+        let output = append_missing_ocr(
+            native,
+            vec!["some native header".into(), "Some native header!".into()],
+        );
+        assert_eq!(output, native);
     }
 }

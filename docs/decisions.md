@@ -382,14 +382,17 @@ Re-extraction is required once to populate locations on existing indexes.
    recovered all previously failed word files whose pages contained extractable content; the rest
    were `no extractable text`, not read errors.
 
-2. **Image-only PDF pages use Vision OCR.** PDF pages with a PDFKit text layer keep that text. Only
-   pages whose `page.string()` is empty are rendered. Rendering uses PDFKit `CropBox`, Core
-   Graphics, **200 DPI**, a **white background**, `page.transformContext_forBox`, and `page.drawWithBox_toContext`;
-   output per side is capped at **5,000 px** to bound memory. The rendered `CGImage` goes to the
-   existing on-device `macos::ocr::recognize_image`. Recognized lines are joined with newlines and
-   remain on the existing `page N` segment. Truly blank pages still produce no text; rendering or
-   OCR failures on an attempted page are errors. Non-empty pages are not rendered or OCR'd, and
-   locked/corrupt PDFs still fail as before.
+2. **Image-only + mixed PDF pages use Vision OCR.** Every page is rendered. PDFKit native text is
+   retained. Pages whose `page.string()` is empty use OCR output; mixed pages append OCR-only lines
+   after native text. Conservative exact + normalized duplicate filtering avoids repeating lines
+   already present; appended OCR does not replace correct native output. Rendering uses PDFKit
+   `CropBox`, Core Graphics, **200 DPI**, a **white background**, `page.transformContext_forBox`, and
+   `page.drawWithBox_toContext`; output per side is capped at **5,000 px** to bound memory. The
+   rendered `CGImage` goes to existing on-device `macos::ocr::recognize_image`. Lines retain `page N`
+   source location + PDF reading order. Truly blank pages still produce no text. Locked/corrupt PDFs
+   fail. **Rendering + OCR failure on any page marks whole file `error`, records `page N` + stage +
+   cause, retains native + already-recovered + other-page output, exposes `Problems`, and requires
+   explicit retry; it is not recorded as complete.** No per-page `Problems` schema is added.
 
 3. **Microsoft Office `~$*` temporary locks are excluded.** `scan::collect` rejects entries whose
    file name starts with `~$`. These 165-byte or shorter owner-lock stubs are not source documents;
@@ -403,11 +406,14 @@ third removes false problems created by Office temporary files, not by Findside.
 remains local; no network OCR or external converter is added. Scanned + mixed `.docx` OCR is documented in
 ADR-24.
 
-**Cost.** Image-only PDF pages cost rendering + OCR time and bounded per-page memory; render scale
-is reduced for very large pages. OCR quality depends on scan quality, fonts, language, rotation,
-and Vision recognition. Multi-page scanned documents can take substantially longer than text PDFs.
-Scanned + mixed Word pages use native embedded-image OCR; rendered-page accuracy is not required. Findside does not infer `OCR` vs `text layer`
-in `source_location`; it records location, not extraction method.
+**Cost.** Every mixed page pays rendering + OCR + merge time in addition to native extraction;
+image-only pages retain rendering + OCR; native-only pages incur supplemental OCR. Per-page memory
+remains bounded + render scale reduced. Appended lines can contain OCR noise; native lines are not
+lost. OCR quality depends on scan quality, fonts, language, rotation + Vision recognition. Multi-page
+documents + scans take substantially longer; measured PR3 benchmark results determine whether an
+image-detection optimization is justified. Scanned + mixed Word pages use native embedded-image OCR;
+rendered-page accuracy is not required. Findside does not infer `OCR` vs `text layer` in
+`source_location`; it records location, not extraction method. CJK-specific changes are not included.
 
 **Recovery.** Back up `~/Library/Application Support/Findside/index.sqlite`, rebuild Findside, run a
 normal rescan of affected folders, or use **Retry Failed** for existing `error` rows and
